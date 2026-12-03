@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -115,6 +116,7 @@ public:
         }
     }
 
+    std::size_t index_sz = 8;
     std::vector<lib_spec> libs;
     virtual bool supports_libs() const { return false; }
     virtual void build (char *sake, std::filesystem::path path, std::string output, std::string extra) = 0;
