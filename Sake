@@ -147,7 +147,7 @@ x86_64::linux {
            // {libs} expands to the linker flags for the libraries declared in target.eva
            // (-L/-l, plus -rpath and the dynamic loader when shared libs are used).
            // It is an empty string when the artifact declares no libs.
-           `ld {obj} {libs} -o {bin}`
+           `ld -O3 {obj} {libs} -o {bin}`
        }
    }
 
@@ -178,7 +178,7 @@ x86_64::linux {
            // The -shared option instructs the linker to produce a shared object instead of an executable.
            // The resulting shared binary is written to the path provided by {shared}.
            // {libs} records the declared libraries as dependencies of the shared object.
-           `ld -shared {obj} {libs} -o {shared}`
+           `ld -O3 -shared {obj} {libs} -o {shared}`
        }
    }
 }
