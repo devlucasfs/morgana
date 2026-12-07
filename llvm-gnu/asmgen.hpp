@@ -15,8 +15,6 @@
 #include "src/codegen/interface.hpp"
 
 /*
- * LLVM IR (x86_64-pc-linux-gnu) backend.
- *
  * Emits textual LLVM IR (opaque pointers `ptr`) compatible with LLVM 15+ (`llc`).
  * Matches the x86_64-linux ABI:
  *   - int, uint, and ptr are 64-bit (i64 / ptr);
@@ -24,7 +22,7 @@
  *   - tuple return values use `sret(<tuple_ty>)` in the first parameter;
  *   - tuple arguments are passed by pointer (`ptr`) and copied by the callee.
  */
-class llvm_gnu_linux : public codegen_interface_methods {
+class llvm_gnu : public codegen_interface_methods {
 public:
     const std::string entrypoint = "_start";
 
@@ -871,7 +869,7 @@ public:
     }
 };
 
-inline std::size_t llvm_gnu_linux::size_of(const Ty& t) {
+inline std::size_t llvm_gnu::size_of(const Ty& t) {
     if( is_tuple(t) ) return tuple_layout(t.tuple);
     if( is_void(t) )  return 0;
     if( is_vec(t) )   return t.bits / 8;
@@ -879,7 +877,7 @@ inline std::size_t llvm_gnu_linux::size_of(const Ty& t) {
     return 8; // int, uint, ptr
 }
 
-inline std::size_t llvm_gnu_linux::align_of(const Ty& t) {
+inline std::size_t llvm_gnu::align_of(const Ty& t) {
     if( is_tuple(t) ) {
         std::size_t a = 1;
         tuple_layout(t.tuple, &a);

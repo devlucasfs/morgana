@@ -1,32 +1,9 @@
-void sleep(i64) {
-@_ : cycles
-i = alloc i64
-store i 0
-::L734ca0d50aea::
-tb3548fc3fa73 = load i
-td091676df40d = load cycles
-tf8b20dc74bba = sle tb3548fc3fa73, td091676df40d
-brez tf8b20dc74bba, L559cd7729344
-::Leb9ddf8ef9ca::
-t5c2db180a4a5 = load i
-t9c1a86b81850 = add t5c2db180a4a5, 1
-store i t9c1a86b81850
-br L734ca0d50aea
-::L559cd7729344::
-}
-
 unfold i64 main()
 
-void _start() {
-    t573d8a686142 = call main()
-}
+extern int puts(ptr)
 
-i64 main() {
-    io_store 0x60004024, 32, 0x1000000000000
-    ::Lcf9c078dffb2::
-    io_store 0x60004014, 32, 0x10000
-    call sleep(50000)
-    io_store 0x60004018, 32, 0x10000
-    call sleep(50000)
-    br Lcf9c078dffb2
+export i64 main() {
+t77327a78e8b3 = str h68656c6c6f2c20776f726c64210a00
+aaa = call puts(t77327a78e8b3)
+ret 0
 }
