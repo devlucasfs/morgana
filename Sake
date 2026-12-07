@@ -182,3 +182,38 @@ x86_64::linux {
        }
    }
 }
+
+// Declares llvm_gnu as a supported target architecture using LLVM IR instead of assembly.
+architecture llvm_gnu
+
+llvm_gnu::linux {
+   dependencies {
+       when $os -eq "x86_64-linux" {
+           opt => package
+           llc => package
+           ld  => package
+           ar  => package
+       }
+   }
+
+   runner native_bin {
+       when $os -eq "x86_64-linux" {
+           `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+           `ld -O3 {obj} {libs} -o {bin}`
+       }
+   }
+
+   runner static_archive {
+       when $os -eq "x86_64-linux" {
+           `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+           `ar rcs {archive} {obj}`
+       }
+   }
+
+   runner shared_object {
+       when $os -eq "x86_64-linux" {
+           `opt -O3 {asm} | llc -O3 -relocation-model=pic -filetype=obj -o {obj}`
+           `ld -O3 -shared {obj} {libs} -o {shared}`
+       }
+   }
+}

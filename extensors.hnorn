@@ -1,4 +1,5 @@
 #define EXTENSORS(E) \
 E("x86_64-linux", x86_64_linux, x86_64_linux_behaviour, "_start")       \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
-E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")
+E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
+E("llvm_gnu-linux", llvm_gnu_linux, llvm_gnu_linux_behaviour, "_start")
