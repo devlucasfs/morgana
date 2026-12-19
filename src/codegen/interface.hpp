@@ -55,6 +55,11 @@ public:
         va_end(ap);
     }
 
+    /* optimization: the whole program before anything is generated, then the index of
+       every instruction right before its method is called */
+    virtual void program(Ins&) {}
+    virtual void at(std::size_t) {}
+
     /* functions */
     virtual void prologue(prologue_t prologue) = 0;
     virtual void epilogue(epilogue_t epilogue) = 0;
@@ -91,6 +96,15 @@ public:
     virtual void loc_store_op(loc_store_op_t op) = 0;
     virtual void loc_get_op(loc_get_op_t op) = 0;
     virtual void loc_set_op(loc_set_op_t op) = 0;
+
+    /* only reaches the targets whose program() makes it */
+    virtual void select_op(select_op_t) {
+        throw std::runtime_error("select is not supported by this target");
+    }
+
+    virtual void vsum_op(vsum_op_t) {
+        throw std::runtime_error("vsum is not supported by this target");
+    }
 
     /* tuples */
     virtual void extract_op(extract_op_t op) {

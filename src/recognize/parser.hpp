@@ -191,6 +191,10 @@ struct label_op         { std::string name; };
 struct br_op            { std::string target; };
 struct branch_op        { std::string cond, target; bool nonzero; };
 struct binary_op        { std::string dst, op; Ty operand, result; Operand a, b; };
+// made by the optimizer, never by the parser: cond ? a : b
+struct select_op        { std::string dst; Ty type; std::string cond; Operand a, b; };
+// same: sum of `count` 8-byte integers, a multiple of eight
+struct vsum_op          { std::string dst; Ty type; Operand ptr, count; };
 struct cast_op          { std::string dst; Ty to, from; std::string src; };
 struct syscall_op       { std::string dst, number; std::vector<Operand> args; };
 struct str_op           { std::string dst, bytes; };
@@ -206,7 +210,7 @@ E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
 E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(str_op) \
-E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op)
+E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op)
 
 #define X(id) , id
 using Instruction = std::variant<std::monostate INSTRUCTION_SET(X)>;
@@ -870,10 +874,19 @@ inline void parse_storep(Ctx& c) {
     Ty type = need_type(c, "a type");
     Tk target = need(c, "pointer name");
     expect(c, {","}, "storep needs a value: storep type ptr, value");
-    Operand value = read_operand(c, "value");
 
-    if( is_tuple(type) || is_void(type) )
-        fail(c, type_tk, "storep only writes scalar values");
+    if( is_void(type) )
+        fail(c, type_tk, "storep can't write void");
+
+    // tuples are copied whole, scalars go through a register
+    Operand value = read_operand(c, "value", is_tuple(type) ? Use::value : Use::scalar);
+
+    if( is_tuple(type) ) {
+        if( value.literal )
+            fail(c, type_tk, "a tuple can't be stored from a literal");
+        if(! same_type(c.sym.lookup(value.text)->type, type) )
+            fail(c, type_tk, "'" + value.text + "' is not " + type_name(type));
+    }
 
     Symbol p = use_as(c, target, Use::pointer);
     c.emit(storep_op{ type, target.lex, via_lea(p), value });

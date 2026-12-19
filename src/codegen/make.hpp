@@ -55,7 +55,11 @@ void codegen(std::string target, FILE *output, Ins ins) {
         .prune_declarations = true,
     });
 
-    for( auto& it : nis.set ) {
+    backend->program(nis);
+
+    for( std::size_t i = 0; i < nis.set.size(); i++ ) {
+        auto& it = nis.set[i];
+        backend->at(i);
         inline_it(prologue);
         inline_it(epilogue);
         inline_it(extern_op);
@@ -79,6 +83,8 @@ void codegen(std::string target, FILE *output, Ins ins) {
 
         inline_it(binary_op);
         inline_it(cast_op);
+        inline_it(select_op);
+        inline_it(vsum_op);
         inline_it(label_op);
         inline_it(br_op);
         inline_it(branch_op);
