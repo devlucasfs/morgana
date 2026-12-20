@@ -20,7 +20,7 @@
 
 class llvm_gnu_behaviour : public behaviour_interface_methods {
 public:
-    using behaviour_interface_methods::behaviour_interface_methods;
+    llvm_gnu_behaviour() { max_int = 2048; }
 
     bool supports_libs() const override {
         return true;

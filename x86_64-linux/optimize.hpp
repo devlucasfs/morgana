@@ -74,7 +74,7 @@ inline bool physical(const Instruction& i) {
         || std::holds_alternative<loc_get_op>(i)  || std::holds_alternative<loc_set_op>(i);
 }
 
-inline bool scalar(const Ty& t) { return ! is_tuple(t) && ! is_vec(t) && ! is_void(t); }
+inline bool scalar(const Ty& t) { return ! by_ref(t) && ! is_vec(t) && ! is_void(t); }
 
 inline bool decimal(const Operand& o, long long& v) {
     if(! o.literal || o.text.empty() || o.text.size() > 9 ) return false;
@@ -367,7 +367,7 @@ struct Shape {
         else if( auto* o = std::get_if<alloc_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<binary_op>(&ins) )  {
             types.emplace(o->dst, o->result);
-            if( o->op[0] == 'e' || o->op[0] == 'n' || o->op[1] == 'l' || o->op[1] == 'g' ) boolean.insert(o->dst);
+            if( is_comparison_op(o->op) ) boolean.insert(o->dst);
         }
         else if( auto* o = std::get_if<cast_op>(&ins) )    types.emplace(o->dst, o->to);
         else if( auto* o = std::get_if<deref_op>(&ins) )   types.emplace(o->dst, o->type);
@@ -553,7 +553,7 @@ inline Code select_values(Code in) {
         if(! b ) return false;
         long long v = 0;
         if( b->op == "udiv" || b->op == "urem" ) return decimal(b->b, v) && v > 0 && (v & (v - 1)) == 0;
-        return b->op != "sdiv" && b->op != "srem";
+        return b->op != "sdiv" && b->op != "srem" && b->op != "fdiv" && b->op != "frem";
     };
     // from `k` to the store that ends the arm
     auto arm = [&](std::size_t k, std::size_t& store) {
@@ -598,7 +598,7 @@ inline Code select_values(Code in) {
         if(! arm(i + 2, a) ) continue;
         const std::string x = s.root(std::get<store_op>(in[a]).target);
         auto type = s.allocs.find(x);
-        if( type == s.allocs.end() || ! scalar(type->second) || ! s.plain(x) ) continue;
+        if( type == s.allocs.end() || ! scalar(type->second) || is_float(type->second) || ! s.plain(x) ) continue;
 
         Operand yes = std::get<store_op>(in[a]).value, no{ x, false };
         if( auto* l = label_at(a + 1); l && *l == br->target ) end = a;
@@ -650,9 +650,7 @@ inline Code select_values(Code in) {
 //   - what nobody reads is removed.
 // ─────────────────────────────────────────────────────────────
 inline bool is_test(const std::string& op) {
-    static const std::unordered_set<std::string> tests = {
-        "eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge" };
-    return tests.count(op) > 0;
+    return is_comparison_op(op);
 }
 
 // the literal means the same in a variable of this size, signed or not
@@ -691,8 +689,8 @@ bool propagate(Code& in, Size size_of) {
     };
     auto same_type = [&](const std::string& a, const std::string& b) {
         const Ty &x = s.types.at(a), &y = s.types.at(b);
-        if( s.boolean.count(a) && scalar(y) ) return true;      // 0 or 1 is the same everywhere
-        return scalar(x) && scalar(y) && (x.kind == y.kind || (size_of(x) == 8 && size_of(y) == 8));
+        if( s.boolean.count(a) && scalar(y) && ! is_float(y) ) return true;      // 0 or 1 is the same everywhere
+        return scalar(x) && scalar(y) && (x.kind == y.kind || (size_of(x) == 8 && size_of(y) == 8 && is_float(x) == is_float(y)));
     };
 
     // 1. in the whole function
@@ -920,7 +918,7 @@ inline bool remove_dead(Code& in) {
             dead |= ! reachable && ! names;
 
             if( auto* o = std::get_if<binary_op>(&ins) ) {
-                const bool divides = o->op.size() == 4 && (o->op.compare(1, 3, "div") == 0 || o->op.compare(1, 3, "rem") == 0);
+                const bool divides = o->op.size() == 4 && o->op[0] != 'f' && (o->op.compare(1, 3, "div") == 0 || o->op.compare(1, 3, "rem") == 0);
                 dead |= unused(o->dst) && (! divides || o->b.literal);
             }
             else if( auto* o = std::get_if<cast_op>(&ins) )   dead |= unused(o->dst);
@@ -976,7 +974,7 @@ inline Code share_values(Code in) {
             dst = b->dst;
         }
         else if( auto* c = std::get_if<cast_op>(&ins); c && scalar(c->to) && scalar(c->from) ) {
-            k = "cast" + kind(c->to) + " " + key(Operand{ c->src, false }, ok);
+            k = "cast" + kind(c->to) + kind(c->from) + " " + key(Operand{ c->src, false }, ok);
             dst = c->dst;
         }
         else if( auto* d = std::get_if<deref_op>(&ins); d && ! d->via_lea && scalar(d->type) ) {

@@ -8,7 +8,7 @@
 
 class x86_64_linux_behaviour : public behaviour_interface_methods {
 public:
-    using behaviour_interface_methods::behaviour_interface_methods;
+    x86_64_linux_behaviour() { max_int = 2048; }
     bool supports_libs() const override { return true; }
     void build(char *sake, std::filesystem::path path, std::string output, std::string extra) override {
         auto _asm     = path / "asm.s";

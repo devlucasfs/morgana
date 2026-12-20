@@ -29,7 +29,14 @@ E(mi8,     "i8",  true,  1) E(mu8,   "u8",    false,  1) \
 E(mi16,    "i16", true,  2) E(mu16,  "u16",   false,  2) \
 E(mi32,    "i32", true,  4) E(mu32,  "u32",   false,  4) \
 E(mi64,    "i64", true,  8) E(mu64,  "u64",   false,  8) \
+E(mi128,   "i128",  true,  16)  E(mu128,  "u128",  false,  16) \
+E(mi256,   "i256",  true,  32)  E(mu256,  "u256",  false,  32) \
+E(mi512,   "i512",  true,  64)  E(mu512,  "u512",  false,  64) \
+E(mi1024,  "i1024", true, 128)  E(mu1024, "u1024", false, 128) \
+E(mi2048,  "i2048", true, 256)  E(mu2048, "u2048", false, 256) \
 E(mint,    "int", true, -1) E(uint,  "uint",  false, -1) \
+E(mf16,    "f16", idek,  2) E(mf32,  "f32",   idek,   4) \
+E(mf64,    "f64", idek,  8)                              \
 E(mptr,    "ptr", idek, -1) E(mvoid, "void",  idek,   0) \
 E(unknown, "",    idek,  0)
 
@@ -83,6 +90,16 @@ inline bool is_integer(morgana_type k) {
     #undef X
     return false;
 }
+
+// More than 64 bits. No register holds one: like a tuple, it is passed and returned by reference.
+// How wide a target can go is in its behaviour (`max_int`).
+inline bool is_wide(const Ty& t) { return is_integer(t.kind) && fixed_size(t.kind).value_or(0) > 8; }
+inline bool by_ref(const Ty& t)  { return is_tuple(t) || is_wide(t); }
+
+inline bool is_float(morgana_type k) {
+    return k == morgana_type::mf16 || k == morgana_type::mf32 || k == morgana_type::mf64;
+}
+inline bool is_float(const Ty& t) { return is_float(t.kind); }
 
 inline bool is_64bit_integer(morgana_type k) {
     return k == morgana_type::mi64 || k == morgana_type::mu64
@@ -181,8 +198,9 @@ struct ptr_to_op        { std::string dst, target; bool function; };            
 struct move_op          { std::string dst, src; };
 struct load_op          { std::string dst, src; };
 struct pack_op          { std::string dst; Ty type; std::vector<std::string> elements; };
-struct call_op          { std::string dst; Ty ret; std::string callee; std::vector<Operand> args; bool sret; };
-struct call_indirect_op { std::string dst; Ty ret; std::string target; bool via_lea; std::vector<Operand> args; bool sret; };
+// types: one per argument, so that the codegen knows what a literal is
+struct call_op          { std::string dst; Ty ret; std::string callee; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
+struct call_indirect_op { std::string dst; Ty ret; std::string target; bool via_lea; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
 struct deref_op         { std::string dst; Ty type; std::string src; bool via_lea; };
 struct store_op         { std::string target; Operand value; };
 struct storep_op        { Ty type; std::string ptr; bool via_lea; Operand value; };
@@ -431,6 +449,9 @@ inline Operand read_operand(Ctx& c, const char* what, Use u = Use::scalar) {
     return op;
 }
 
+// Literals are always integers. Where a float is expected, they are its BITS: 1.0 is written
+// 4607182418800017408 in a f64 and 1065353216 in a f32.
+
 // nullopt for literals
 inline std::optional<Ty> operand_type(Ctx& c, const Operand& op) {
     if( op.literal ) return std::nullopt;
@@ -539,6 +560,14 @@ inline std::string decode_literal(Ctx& c, const Tk& tk) {
     return bytes;
 }
 
+// The operations of f16, f32 and f64. A comparison with a NaN is false, except `fne`.
+inline bool is_float_op(const std::string& op) {
+    static const std::unordered_set<std::string> ops = {
+        "fadd", "fsub", "fmul", "fdiv", "frem", "feq", "fne", "flt", "fle", "fgt", "fge",
+    };
+    return ops.count(op) > 0;
+}
+
 // <name> = <op> <a>, <b>
 inline bool is_binary_op(const std::string& op) {
     static const std::unordered_set<std::string> ops = {
@@ -546,15 +575,26 @@ inline bool is_binary_op(const std::string& op) {
         "shl", "shr", "sar",
         "eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge",
     };
-    return ops.count(op) > 0;
+    return ops.count(op) > 0 || is_float_op(op);
 }
 
 // comparisons produce a 1-byte boolean (u8)
 inline bool is_comparison_op(const std::string& op) {
     static const std::unordered_set<std::string> ops = {
         "eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge",
+        "feq", "fne", "flt", "fle", "fgt", "fge",
     };
     return ops.count(op) > 0;
+}
+
+// A float, or an integer of more than 64 bits, is only written where a value of the same kind and
+// size is expected: there is no implicit conversion.
+inline void match_type(Ctx& c, const Tk& tk, const Operand& value, const Ty& wanted) {
+    auto t = operand_type(c, value);
+    if( t && (((is_float(*t) || is_float(wanted)) && ! same_type(*t, wanted))
+           || ((is_wide(*t) || is_wide(wanted)) && fixed_size(t->kind) != fixed_size(wanted.kind))) )
+        fail(c, tk, "'" + value.text + "' is a " + type_name(*t) + ", but a " + type_name(wanted)
+                    + " is needed here (use `cast`)");
 }
 
 // (a and b: names or integer literals, at least one must be a name)
@@ -572,6 +612,13 @@ inline void parse_binary(Ctx& c, const std::string& dst, const Tk& op_tk) {
         fail(c, op_tk, "'" + op + "' needs at least one named operand");
 
     Ty operand = ta ? *ta : *tb;
+
+    for( const auto& t : { ta, tb } ) {
+        if(! t || is_float(*t) == is_float_op(op) ) continue;
+        fail(c, op_tk, "'" + op + "' doesn't work with a " + type_name(*t));
+    }
+    if( ta && tb && is_float_op(op) && ta->kind != tb->kind )
+        fail(c, op_tk, "The operands of '" + op + "' are a " + type_name(*ta) + " and a " + type_name(*tb));
 
     // only the fixed-size types can be compared here; int/uint/ptr are the codegen's business
     if( ta && tb ) {
@@ -611,6 +658,8 @@ inline void parse_branch(Ctx& c, bool nonzero) {
     auto why = invalid_for(s, Use::scalar);
     if(! why.empty() )
         fail(c, cond, "'" + cond.lex + "' can't be used as a branch condition: it " + why);
+    if( is_float(s.type) || is_wide(s.type) )
+        fail(c, cond, "'" + cond.lex + "' is a " + type_name(s.type) + ", it can't be used as a branch condition");
 
     c.emit(branch_op{ cond.lex, target.lex, nonzero });
 }
@@ -645,9 +694,18 @@ inline std::vector<Operand> emit_arguments(Ctx& c, const Symbol& fn) {
         if( at && is_tuple(param) && !same_type(param, *at) )
             fail(c, open, "Argument " + n + " expects " + type_name(param)
                           + ", but '" + args[k].text + "' is " + type_name(*at));
+
+        match_type(c, open, args[k], param);
     }
 
     return args;
+}
+
+// the types of the arguments of a function that isn't known. A literal there is an integer
+inline std::vector<Ty> argument_types(Ctx& c, const std::vector<Operand>& args) {
+    std::vector<Ty> out;
+    for( const auto& a : args ) out.push_back(operand_type(c, a).value_or(make_ty(morgana_type::mi64)));
+    return out;
 }
 
 // call <fn>(<args>)   # void functions
@@ -659,7 +717,7 @@ inline void parse_call_void(Ctx& c) {
         fail(c, name, "The function " + name.lex + " has a return type. You need to collect it.");
 
     auto args = emit_arguments(c, fn);
-    c.emit(call_op{ "", fn.type, name.lex, std::move(args), false });
+    c.emit(call_op{ "", fn.type, name.lex, std::move(args), false, fn.params });
 }
 
 // call_indirect <ptr>(<args>)    # void only: the signature isn't known
@@ -670,7 +728,8 @@ inline void parse_call_indirect(Ctx& c) {
     expect(c, {"("});
     auto args = operand_list(c, ")");
 
-    c.emit(call_indirect_op{ "", make_ty(morgana_type::mvoid), target.lex, via_lea(p), std::move(args), false });
+    auto types = argument_types(c, args);
+    c.emit(call_indirect_op{ "", make_ty(morgana_type::mvoid), target.lex, via_lea(p), std::move(args), false, std::move(types) });
 }
 
 // <name> = call <fn>(<args>)
@@ -681,10 +740,10 @@ inline void assign_call(Ctx& c, const std::string& dst) {
     if( is_void(fn.type) )
         fail(c, fn_tk, "The function " + fn_tk.lex + " has no return type. You do not need to collect it.");
 
-    bool sret = is_tuple(fn.type);
+    bool sret = by_ref(fn.type);
     auto args = emit_arguments(c, fn);
 
-    c.emit(call_op{ dst, fn.type, fn_tk.lex, std::move(args), sret });
+    c.emit(call_op{ dst, fn.type, fn_tk.lex, std::move(args), sret, fn.params });
     c.sym.push(dst, value_symbol(fn.type));
 }
 
@@ -702,7 +761,8 @@ inline void assign_call_indirect(Ctx& c, const std::string& dst) {
     expect(c, {"("});
     auto args = operand_list(c, ")");
 
-    c.emit(call_indirect_op{ dst, ret, target.lex, via_lea(p), std::move(args), is_tuple(ret) });
+    auto types = argument_types(c, args);
+    c.emit(call_indirect_op{ dst, ret, target.lex, via_lea(p), std::move(args), by_ref(ret), std::move(types) });
     c.sym.push(dst, value_symbol(ret));
 }
 
@@ -834,6 +894,7 @@ inline void parse_store(Ctx& c) {
     use_as(c, name, Use::store_target, "Allocation");
 
     Operand value = read_operand(c, "value", Use::value);
+    match_type(c, name, value, c.sym.lookup(name.lex)->type);
     c.emit(store_op{ name.lex, value });
 }
 
@@ -865,6 +926,7 @@ inline void parse_ret(Ctx& c, const Tk& at) {
     if(! tuple_fn && is_tuple(s.type) )
         fail(c, tk, "'" + tk.lex + "' is a tuple, but the function returns " + type_name(c.current->ret));
 
+    match_type(c, tk, Operand{ tk.lex, false }, c.current->ret);
     c.emit(ret_op{ Operand{ tk.lex, false } });
 }
 
@@ -887,6 +949,8 @@ inline void parse_storep(Ctx& c) {
         if(! same_type(c.sym.lookup(value.text)->type, type) )
             fail(c, type_tk, "'" + value.text + "' is not " + type_name(type));
     }
+
+    match_type(c, type_tk, value, type);
 
     Symbol p = use_as(c, target, Use::pointer);
     c.emit(storep_op{ type, target.lex, via_lea(p), value });
@@ -1028,7 +1092,8 @@ inline void assign_str(Ctx& c, const std::string& dst) {
     c.sym.push(dst, value_symbol(make_ty(morgana_type::mptr)));
 }
 
-// <name> = cast <type> <value>   (integer <-> integer, ptr <-> ptr, ptr <-> 64-bit)
+// <name> = cast <type> <value>   (integer <-> integer, integer <-> float, float <-> float,
+//                                  ptr <-> ptr, ptr <-> 64-bit)
 inline void assign_cast(Ctx& c, const std::string& dst) {
     Tk type_tk = c.peek();
     Ty type = need_type(c, "a type");
@@ -1037,6 +1102,9 @@ inline void assign_cast(Ctx& c, const std::string& dst) {
 
     if( is_tuple(type) || is_void(type) )
         fail(c, type_tk, "cast only converts scalar values");
+
+    if( (is_wide(type) && is_float(s.type)) || (is_float(type) && is_wide(s.type)) )
+        fail(c, type_tk, "cast doesn't convert between a " + type_name(s.type) + " and a " + type_name(type));
 
     if( is_ptr(s.type) != is_ptr(type) ) {
         const Ty& other = is_ptr(type) ? s.type : type;

@@ -22,6 +22,18 @@ rule espressif {
    die "You don't have expressif toolchain intalled. Or is out of your PATHs. Download it or update our paths.\n"
 }
 
+// Missing MinGW-w64 tool (the name of the tool isn't the name of its package).
+rule mingw {
+   when $os -eq "x86_64-linux" {
+       die "{@} is not installed. It is part of the MinGW-w64 toolchain, used to build for Windows.\n"
+           "Try installing it with:\n\~> e.g. sudo pacman -S mingw-w64-gcc"
+   }
+   when $os -eq "x86_64-windows" {
+       die "{@} is not installed, or is out of your PATH. It is part of the MinGW-w64 toolchain.\n"
+           "Try installing it with (MSYS2):\n\~> e.g. pacman -S mingw-w64-x86_64-gcc"
+   }
+}
+
 // ─────────────────────────────────────────────────────────────
 // AVR ATmega328P (e.g. Arduino Uno)
 // ─────────────────────────────────────────────────────────────
@@ -155,6 +167,63 @@ x86_64::linux {
        when $os -eq "x86_64-linux" {
            `as {asm} -o {obj}`
            `ld -O3 -shared {obj} {libs} -o {shared}`
+       }
+   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// x86_64 Windows (MinGW-w64 toolchain, assembly source)
+// Same runners as x86_64::linux, making PE/COFF. From Linux it is a cross-compilation, and the
+// tools have the name of the target as a prefix; on Windows they are the native ones.
+// ─────────────────────────────────────────────────────────────
+
+x86_64::windows {
+   dependencies {
+       when $os -eq "x86_64-linux" {
+           "x86_64-w64-mingw32-as" => mingw   // assembly source -> COFF object
+           "x86_64-w64-mingw32-ld" => mingw   // linker
+           "x86_64-w64-mingw32-ar" => mingw   // archiver
+       }
+       when $os -eq "x86_64-windows" {
+           "as" => mingw   // assembly source -> COFF object
+           "ld" => mingw   // linker
+           "ar" => mingw   // archiver
+       }
+   }
+
+   // Executable (.exe). {libs} always ends with the system libraries (msvcrt, kernel32).
+   runner native_bin {
+       when $os -eq "x86_64-linux" {
+           `x86_64-w64-mingw32-as {asm} -o {obj}`
+           `x86_64-w64-mingw32-ld -O3 --subsystem console -e _start {obj} {libs} -o {bin}`
+       }
+       when $os -eq "x86_64-windows" {
+           `as {asm} -o {obj}`
+           `ld -O3 --subsystem console -e _start {obj} {libs} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       when $os -eq "x86_64-linux" {
+           `x86_64-w64-mingw32-as {asm} -o {obj}`
+           `x86_64-w64-mingw32-ar rcs {archive} {obj}`
+       }
+       when $os -eq "x86_64-windows" {
+           `as {asm} -o {obj}`
+           `ar rcs {archive} {obj}`
+       }
+   }
+
+   // Shared library (.dll). -e 0: there is no DllMain to call when it's loaded.
+   runner shared_object {
+       when $os -eq "x86_64-linux" {
+           `x86_64-w64-mingw32-as {asm} -o {obj}`
+           `x86_64-w64-mingw32-ld -O3 -shared -e 0 {obj} {libs} -o {shared}`
+       }
+       when $os -eq "x86_64-windows" {
+           `as {asm} -o {obj}`
+           `ld -O3 -shared -e 0 {obj} {libs} -o {shared}`
        }
    }
 }

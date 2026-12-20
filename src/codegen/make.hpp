@@ -48,12 +48,31 @@ if( std::holds_alternative<T>(it) ) do {                         \
 #define inline_it(T)                                            \
 check_it(T, { backend->T(data); });
 
+// A type that the target can't operate is an error here, and not wrong code in the backend.
+inline void check_integers(const std::string& target, const Ins& ins) {
+    const std::size_t max = behaviours(target)->max_int;
+    auto check = [&](const Ty& t) {
+        if( is_wide(t) && *fixed_size(t.kind) * 8 > max )
+            throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by " + target
+                                     + ", which goes up to " + std::to_string(max) + " bits");
+    };
+    for( const auto& it : ins.set )
+        std::visit([&](const auto& o) {
+            if constexpr( requires { o.type; } )    check(o.type);
+            if constexpr( requires { o.to; } )      check(o.to);
+            if constexpr( requires { o.ret; } )     check(o.ret);
+            if constexpr( requires { o.operand; } ) check(o.operand);
+            if constexpr( requires { o.params; } )  for( const auto& p : o.params ) check(p);
+        }, it);
+}
+
 void codegen(std::string target, FILE *output, Ins ins) {
     auto backend = instance(target, output);
     auto nis = optimize(ins, opt_options {
         .roots = { backend->entrypoint },
         .prune_declarations = true,
     });
+    check_integers(target, nis);
 
     backend->program(nis);
 

@@ -1261,6 +1261,7 @@ inline std::size_t xtensa_lx7::size_of(const Ty& t) {
     if( is_tuple(t) ) return tuple_layout(t.tuple);
     if( is_vec(t) )   return t.bits / 8;
     if( is_void(t) )  return 0;
+    if( is_float(t) ) throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by xtensa_lx7 yet");
     if( auto s = fixed_size(t.kind) ) return *s;
     return 4;   // int, uint, ptr (32-bit machine)
 }

@@ -131,6 +131,7 @@ public:
     }
 
     std::size_t index_sz = 8;
+    std::size_t max_int  = 64;      // bits of the biggest integer that the target can operate
     std::vector<lib_spec> libs;
     virtual bool supports_libs() const { return false; }
     virtual void build (char *sake, std::filesystem::path path, std::string output, std::string extra) = 0;

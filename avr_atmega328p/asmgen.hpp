@@ -1252,6 +1252,7 @@ public:
 inline std::size_t avr_atmega328p::size_of(const Ty& t) {
     if( is_tuple(t) ) return tuple_layout(t.tuple);
     if( is_void(t) )  return 0;
+    if( is_float(t) ) throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by avr_atmega328p yet");
     if( auto s = fixed_size(t.kind) ) return *s;
     return 2;   // int, uint, ptr
 }

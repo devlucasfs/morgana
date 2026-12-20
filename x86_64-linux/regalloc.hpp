@@ -23,7 +23,8 @@
  *   1. slots that can live in a register: scalars whose address is never taken;
  *   2. liveness of those slots, over the control flow graph;
  *   3. registers, handed out by priority (uses, weighted by loop depth). A slot that is live
- *      across a call only gets a callee-saved one.
+ *      across a call only gets a callee-saved one. f32 and f64 have their own registers, all of
+ *      them lost in a call; a f16 is only moved around, like an integer of two bytes.
  *
  * Anything it doesn't handle (code that names physical registers) is left in memory.
  */
@@ -34,6 +35,7 @@ using Range = std::pair<std::size_t, std::size_t>;   // [first, last], in points
 struct Slot {
     std::size_t size = 0;
     bool   sgn       = false;
+    bool   flt       = false;  // wants a vector register
     bool   candidate = false;
     int    same_as   = -1;     // shares the storage of this slot (see `merge_stores`)
     int    reg       = -1;     // result: index given by the caller in `pools`
@@ -49,6 +51,7 @@ struct Pools {
     std::vector<int> volatile_;   // lost in a call
     std::vector<int> saved;       // the function has to restore them
     std::vector<int> args;        // where call arguments go (only used as a hint)
+    std::vector<int> floats;      // vector registers: lost in a call, and not where arguments go
 };
 
 // base + index * scale + disp, read by the instruction that uses the memory
@@ -84,7 +87,8 @@ inline bool small_literal(const Operand& o, long long& v) {
 
 inline bool is_compare(const std::string& o) {
     return o == "eq" || o == "ne" || o == "slt" || o == "sle" || o == "sgt" || o == "sge"
-        || o == "ult" || o == "ule" || o == "ugt" || o == "uge";
+        || o == "ult" || o == "ule" || o == "ugt" || o == "uge"
+        || o == "flt" || o == "fle" || o == "fgt" || o == "fge";    // feq and fne need two flags
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -113,7 +117,8 @@ class Pass {
         Slot s;
         s.size = size_of(t);
         s.sgn  = is_signed(t.kind);
-        s.candidate = ! is_tuple(t) && ! is_vec(t) && ! is_void(t)
+        s.flt  = is_float(t) && s.size >= 4;
+        s.candidate = ! by_ref(t) && ! is_vec(t) && ! is_void(t)
                    && (s.size == 1 || s.size == 2 || s.size == 4 || s.size == 8);
         plan.slots.push_back(std::move(s));
         return static_cast<int>(plan.slots.size()) - 1;
@@ -350,8 +355,8 @@ private:
 
         for( std::size_t i = 1; i < n; i++ ) {
             const std::string* ptr = nullptr;
-            if( auto* o = std::get_if<deref_op>(&ins[first + i]); o && ! o->via_lea && ! is_tuple(o->type) ) ptr = &o->src;
-            if( auto* o = std::get_if<storep_op>(&ins[first + i]); o && ! o->via_lea && ! is_tuple(o->type) ) ptr = &o->ptr;
+            if( auto* o = std::get_if<deref_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) ptr = &o->src;
+            if( auto* o = std::get_if<storep_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) ptr = &o->ptr;
             if(! ptr ) continue;
 
             const int p = slot_of(Operand{ *ptr, false });
@@ -433,7 +438,7 @@ private:
             std::size_t k = i + 1;
             while( k < n && (std::holds_alternative<load_op>(ins[first + k]) || std::holds_alternative<move_op>(ins[first + k])) ) k++;
             auto* b = k < n ? std::get_if<binary_op>(&ins[first + k]) : nullptr;
-            if(! b || plan.skip[k] || plan.mask.count(k) || op_b[k] != t || op_a[k] == t || size_of(b->operand) != 8 ) continue;
+            if(! b || plan.skip[k] || plan.mask.count(k) || op_b[k] != t || op_a[k] == t || size_of(b->operand) != 8 || is_float(b->operand) ) continue;
             if(! is_compare(b->op) && (size_of(b->result) != 8 || (b->op != "add" && b->op != "sub" && b->op != "mul"
                 && b->op != "and" && b->op != "or" && b->op != "xor")) ) continue;
 
@@ -484,7 +489,7 @@ private:
             Slot& ts = plan.slots[t];
             const Slot& xs = plan.slots[x];
             if( x == t || ! ts.candidate || ts.uses != 1 || ts.defs != 1 ) continue;
-            if( ts.size != xs.size || ts.sgn != xs.sgn || ! xs.candidate ) continue;
+            if( ts.size != xs.size || ts.sgn != xs.sgn || ts.flt != xs.flt || ! xs.candidate ) continue;
             ts.same_as = x;
         }
         for( auto* sets : { &use, &def } )
@@ -614,7 +619,7 @@ private:
 
         for( std::size_t i = 1; i + 1 < n; i++ ) {
             int t = plan.of_ins[i];
-            if(! temporary(t) || shared[t] || plan.slots[t].same_as >= 0 || def[i].size() != 1 ) continue;
+            if(! temporary(t) || plan.slots[t].flt || shared[t] || plan.slots[t].same_as >= 0 || def[i].size() != 1 ) continue;
             if( std::count(use[i + 1].begin(), use[i + 1].end(), t) != 1 ) continue;
             const Instruction& it = ins[first + i + 1];
             // a copy is better made in its final place, if the value isn't already in rax
@@ -659,7 +664,7 @@ private:
         }
 
         const auto& pro = std::get<prologue>(ins[first]);
-        for( std::size_t k = 0, at = is_tuple(pro.ret); k < pro.params.size() && at < pools.args.size(); k++, at++ )
+        for( std::size_t k = 0, at = by_ref(pro.ret); k < pro.params.size() && at < pools.args.size(); k++, at++ )
             if( plan.slots[k].hint < 0 ) plan.slots[k].hint = pools.args[at];
 
         std::vector<int> order;
@@ -683,12 +688,26 @@ private:
             bool crosses = false;
             for( const auto& r : slot.live )
                 for( std::size_t i = r.first / 2; i <= r.second / 2 && i < n && ! crosses; i++ )
-                    crosses = is_call[i] && r.first <= 2 * i && r.second > 2 * i;
+                    crosses = (is_call[i] || (slot.flt && std::holds_alternative<vsum_op>(ins[first + i])))
+                           && r.first <= 2 * i && r.second > 2 * i;
+
+            if( slot.flt ) {
+                std::vector<int> options;
+                for( int other : wish[s] ) if( plan.slots[other].flt && plan.slots[other].reg >= 0 ) options.push_back(plan.slots[other].reg);
+                options.insert(options.end(), pools.floats.begin(), pools.floats.end());
+                for( int r : options ) {
+                    if( crosses || ! fits(s, r) ) continue;
+                    slot.reg = r;
+                    taken[r].push_back(s);
+                    break;
+                }
+                continue;
+            }
 
             std::vector<int> options;
             if( slot.hint >= 0 ) options.push_back(slot.hint);
             for( int other : wish[s] )
-                if( plan.slots[other].reg > 0 ) options.push_back(plan.slots[other].reg);
+                if( plan.slots[other].reg > 0 && ! plan.slots[other].flt ) options.push_back(plan.slots[other].reg);
             if(! crosses ) {
                 options.insert(options.end(), pools.volatile_.begin(), pools.volatile_.end());
             }

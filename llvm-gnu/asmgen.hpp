@@ -20,7 +20,11 @@
  *   - int, uint, and ptr are 64-bit (i64 / ptr);
  *   - tuples map to LLVM struct types `{ ... }` with natural alignment;
  *   - tuple return values use `sret(<tuple_ty>)` in the first parameter;
- *   - tuple arguments are passed by pointer (`ptr`) and copied by the callee.
+ *   - tuple arguments are passed by pointer (`ptr`) and copied by the callee;
+ *   - integers of more than 64 bits are an iN of LLVM, passed and returned like a tuple. Inside a
+ *     tuple they are an array of words: LLVM would align an i128 to 16 bytes, and Morgana to 8;
+ *   - floats are kept as the integer with their bits (f64: i64) and only are a `double`, `float` or
+ *     `half` in signatures and operations.
  */
 class llvm_gnu : public codegen_interface_methods {
 public:
@@ -102,11 +106,42 @@ private:
             std::string s = "{ ";
             for( std::size_t i = 0; i < t.tuple.elements.size(); i++ ) {
                 if( i ) s += ", ";
-                s += llvm_ty(make_ty(t.tuple.elements[i].first, t.tuple.elements[i].second));
+                const Ty e = make_ty(t.tuple.elements[i].first, t.tuple.elements[i].second);
+                s += is_wide(e) ? "[" + std::to_string(size_of(e) / 8) + " x i64]" : llvm_ty(e);
             }
             return s + " }";
         }
         return "i" + std::to_string(size_of(t) * 8);
+    }
+
+    // the type in signatures and in float operations
+    static std::string abi_ty(const Ty& t) {
+        switch( t.kind ) {
+            case morgana_type::mf16: return "half";
+            case morgana_type::mf32: return "float";
+            case morgana_type::mf64: return "double";
+            default:                 return llvm_ty(t);
+        }
+    }
+
+    std::string from_bits(const std::string& v, const Ty& t) {
+        if(! is_float(t) ) return v;
+        std::string r = next_tmp();
+        emit_inst(r + " = bitcast " + llvm_ty(t) + " " + v + " to " + abi_ty(t));
+        return r;
+    }
+
+    std::string to_bits(const std::string& v, const Ty& t) {
+        if(! is_float(t) ) return v;
+        std::string r = next_tmp();
+        emit_inst(r + " = bitcast " + abi_ty(t) + " " + v + " to " + llvm_ty(t));
+        return r;
+    }
+
+    void save(const std::string& dst, const Ty& t, const std::string& bits) {
+        Entry d = make_slot(t);
+        emit_inst("store " + llvm_ty(t) + " " + bits + ", ptr " + d.ptr + ", align " + std::to_string(align_of(t)));
+        vars[dst] = d;
     }
 
     static std::string llvm_ident(const std::string& name) {
@@ -222,6 +257,7 @@ private:
 
     std::string eval_operand(const Operand& op, const Ty& target_ty) {
         if( op.literal ) {
+            if( is_wide(target_ty) ) return op.text;
             long long v = parse_lit(op.text);
             if( is_ptr(target_ty) ) {
                 if( v == 0 ) return "null";
@@ -249,7 +285,7 @@ private:
     }
 
     void call_common(const std::string& dst, const Ty& ret, const std::vector<Operand>& args,
-                     bool sret, const std::string* direct, const Entry* target, bool target_lea) {
+                     const std::vector<Ty>& types, bool sret, const std::string* direct, const Entry* target, bool target_lea) {
         Entry d;
         const bool has_ret = !is_void(ret);
         if( has_ret ) d = make_slot(ret);
@@ -271,10 +307,16 @@ private:
             call_args.push_back("ptr sret(" + llvm_ty(ret) + ") " + d.ptr);
         }
 
-        for( const auto& arg : args ) {
-            if( !arg.literal ) {
+        for( std::size_t k = 0; k < args.size(); k++ ) {
+            const Operand& arg = args[k];
+            if( is_float(types[k]) ) {
+                call_args.push_back(abi_ty(types[k]) + " " + from_bits(eval_operand(arg, types[k]), types[k]));
+            } else if( arg.literal && is_wide(types[k]) ) {
+                save("#arg", types[k], arg.text);
+                call_args.push_back("ptr " + var("#arg").ptr);
+            } else if( !arg.literal ) {
                 const Entry& ae = var(arg.text);
-                if( is_tuple(ae.type) ) {
+                if( by_ref(ae.type) && !ae.addr ) {
                     call_args.push_back("ptr " + ae.ptr);
                 } else {
                     Ty aty = ae.addr ? make_ty(morgana_type::mptr) : ae.type;
@@ -292,7 +334,7 @@ private:
             arg_str += call_args[i];
         }
 
-        std::string ret_str = (has_ret && !sret) ? llvm_ty(ret) : "void";
+        std::string ret_str = (has_ret && !sret) ? abi_ty(ret) : "void";
         if( has_ret && !sret ) {
             std::string res = next_tmp();
             emit_inst(res + " = call " + ret_str + " " + callee_expr + "(" + arg_str + ")");
@@ -390,7 +432,7 @@ public:
         block_terminated = false;
 
         fn_ret = prologue.ret;
-        fn_sret = is_tuple(fn_ret);
+        fn_sret = by_ref(fn_ret);
 
         std::vector<std::string> sig_params;
         if( fn_sret ) {
@@ -401,13 +443,13 @@ public:
         for( std::size_t k = 0; k < prologue.params.size(); k++ ) {
             const auto& p = prologue.params[k];
             std::string arg_name = "%__arg" + std::to_string(k);
-            sig_params.push_back((is_tuple(p) ? "ptr " : llvm_ty(p) + " ") + arg_name);
+            sig_params.push_back((by_ref(p) ? "ptr " : abi_ty(p) + " ") + arg_name);
 
             Entry e = make_slot(p);
-            if( is_tuple(p) ) {
+            if( by_ref(p) ) {
                 emit_memcpy(e.ptr, arg_name, e.slot_bytes);
             } else {
-                emit_inst("store " + llvm_ty(p) + " " + arg_name + ", ptr " + e.ptr
+                emit_inst("store " + abi_ty(p) + " " + arg_name + ", ptr " + e.ptr
                           + ", align " + std::to_string(align_of(p)));
             }
             param_slots.push_back(e);
@@ -425,7 +467,7 @@ public:
             pstr += sig_params[i];
         }
 
-        std::string ret_str = (is_void(fn_ret) || fn_sret) ? "void" : llvm_ty(fn_ret);
+        std::string ret_str = (is_void(fn_ret) || fn_sret) ? "void" : abi_ty(fn_ret);
         fn_header = "define " + ret_str + " @" + llvm_ident(current) + "(" + pstr + ") {\nentry:\n";
     }
 
@@ -443,8 +485,8 @@ public:
             if( is_void(fn_ret) || fn_sret ) {
                 emit_inst("ret void");
             } else {
-                std::string rty = llvm_ty(fn_ret);
-                emit_inst("ret " + rty + (is_ptr(fn_ret) ? " null" : " 0"));
+                std::string rty = abi_ty(fn_ret);
+                emit_inst("ret " + rty + (is_ptr(fn_ret) ? " null" : is_float(fn_ret) ? " 0.0" : " 0"));
             }
         }
 
@@ -457,11 +499,11 @@ public:
         ensure_header();
         if( !externs.insert(op.name).second ) return;
 
-        bool sret = is_tuple(op.ret);
+        bool sret = by_ref(op.ret);
         std::vector<std::string> params;
         if( sret ) params.push_back("ptr sret(" + llvm_ty(op.ret) + ")");
         for( const auto& p : op.params ) {
-            params.push_back(is_tuple(p) ? "ptr" : llvm_ty(p));
+            params.push_back(by_ref(p) ? "ptr" : abi_ty(p));
         }
 
         std::string pstr;
@@ -470,7 +512,7 @@ public:
             pstr += params[i];
         }
 
-        std::string ret_str = (is_void(op.ret) || sret) ? "void" : llvm_ty(op.ret);
+        std::string ret_str = (is_void(op.ret) || sret) ? "void" : abi_ty(op.ret);
         emit("declare %s @%s(%s)\n", ret_str.c_str(), llvm_ident(op.name).c_str(), pstr.c_str());
     }
 
@@ -642,12 +684,12 @@ public:
     }
 
     void call_op(call_op_t op) override {
-        call_common(op.dst, op.ret, op.args, op.sret, &op.callee, nullptr, false);
+        call_common(op.dst, op.ret, op.args, op.types, op.sret, &op.callee, nullptr, false);
     }
 
     void call_indirect_op(call_indirect_op_t op) override {
         Entry t = var(op.target);
-        call_common(op.dst, op.ret, op.args, op.sret, nullptr, &t, op.via_lea);
+        call_common(op.dst, op.ret, op.args, op.types, op.sret, nullptr, &t, op.via_lea);
     }
 
     void ret_op(ret_op_t op) override {
@@ -661,7 +703,10 @@ public:
             return;
         }
 
-        if( fn_sret ) {
+        if( is_wide(fn_ret) ) {
+            emit_inst("store " + llvm_ty(fn_ret) + " " + eval_operand(op.value, fn_ret) + ", ptr " + sret_ptr + ", align 8");
+            emit_inst("ret void");
+        } else if( fn_sret ) {
             if( op.value.literal )
                 throw std::runtime_error("codegen: a tuple function can't return a literal");
             const Entry& s = var(op.value.text);
@@ -670,8 +715,8 @@ public:
         } else if( is_void(fn_ret) ) {
             emit_inst("ret void");
         } else {
-            std::string v = eval_operand(op.value, fn_ret);
-            emit_inst("ret " + llvm_ty(fn_ret) + " " + v);
+            std::string v = from_bits(eval_operand(op.value, fn_ret), fn_ret);
+            emit_inst("ret " + abi_ty(fn_ret) + " " + v);
         }
         block_terminated = true;
     }
@@ -698,15 +743,52 @@ public:
         vars[op.dst] = d;
     }
 
+    void float_op(const binary_op_t& op) {
+        static const std::unordered_map<std::string, std::string> ops = {
+            { "fadd", "fadd" }, { "fsub", "fsub" }, { "fmul", "fmul" }, { "fdiv", "fdiv" }, { "frem", "frem" },
+            { "feq", "fcmp oeq" }, { "fne", "fcmp une" }, { "flt", "fcmp olt" },
+            { "fle", "fcmp ole" }, { "fgt", "fcmp ogt" }, { "fge", "fcmp oge" },
+        };
+        const Ty& t = op.operand;
+        std::string a = from_bits(eval_operand(op.a, t), t);
+        std::string b = from_bits(eval_operand(op.b, t), t);
+        std::string res = next_tmp();
+        emit_inst(res + " = " + ops.at(op.op) + " " + abi_ty(t) + " " + a + ", " + b);
+
+        if(! is_comparison_op(op.op) ) { save(op.dst, t, to_bits(res, t)); return; }
+        std::string z = next_tmp();
+        emit_inst(z + " = zext i1 " + res + " to " + llvm_ty(op.result));
+        save(op.dst, op.result, z);
+    }
+
+    void float_cast(const cast_op_t& op) {
+        std::string v = from_bits(eval_operand(Operand{ op.src, false }, op.from), op.from);
+        const std::size_t from = size_of(op.from), to = size_of(op.to);
+        std::string how;
+        if( is_float(op.from) && is_float(op.to) ) how = from == to ? "bitcast" : from < to ? "fpext" : "fptrunc";
+        else if( is_float(op.to) )                 how = is_signed_kind(op.from.kind) ? "sitofp" : "uitofp";
+        else                                       how = is_signed_kind(op.to.kind)   ? "fptosi" : "fptoui";
+        std::string r = next_tmp();
+        emit_inst(r + " = " + how + " " + abi_ty(op.from) + " " + v + " to " + abi_ty(op.to));
+        save(op.dst, op.to, to_bits(r, op.to));
+    }
+
     void binary_op(binary_op_t op) override {
+        if( is_float_op(op.op) ) { float_op(op); return; }
+
         Ty op_ty = is_ptr(op.operand) ? make_ty(morgana_type::mu64) : op.operand;
         std::string lty = llvm_ty(op_ty);
 
         std::string a = eval_operand(op.a, op_ty);
         std::string b = eval_operand(op.b, op_ty);
+        const std::string& o = op.op;
+        if( is_wide(op_ty) && (o == "shl" || o == "shr" || o == "sar") ) {      // like the processor does
+            std::string amount = next_tmp();
+            emit_inst(amount + " = and " + lty + " " + b + ", " + std::to_string(size_of(op_ty) * 8 - 1));
+            b = amount;
+        }
         std::string res = next_tmp();
 
-        const std::string& o = op.op;
         if( o == "add" || o == "sub" || o == "mul" || o == "and" || o == "or" || o == "xor"
             || o == "shl" || o == "sdiv" || o == "udiv" || o == "srem" || o == "urem" ) {
             emit_inst(res + " = " + o + " " + lty + " " + a + ", " + b);
@@ -744,6 +826,8 @@ public:
     }
 
     void cast_op(cast_op_t op) override {
+        if( is_float(op.from) || is_float(op.to) ) { float_cast(op); return; }
+
         const Entry& s = var(op.src);
         Ty src_ty = s.addr ? make_ty(morgana_type::mptr) : op.from;
         if( src_ty.kind == morgana_type::unknown ) src_ty = s.type;
@@ -885,5 +969,5 @@ inline std::size_t llvm_gnu::align_of(const Ty& t) {
     }
     if( is_vec(t) ) return std::min<std::size_t>(t.bits / 8, 16);
     std::size_t s = size_of(t);
-    return s == 0 ? 1 : s;
+    return s == 0 ? 1 : std::min<std::size_t>(s, 8);
 }
