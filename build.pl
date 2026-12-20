@@ -387,11 +387,17 @@ if( $needs_link ) {
 
     my $tmp = "$OUTPUT.tmp.$$";
 
+    # Libraries go after the objects: ld only takes from a library what is undefined
+    # so far. Linux allows undefined symbols in a -shared library, Windows doesn't.
+    my @libs  = grep {  /^-l/ } @{$CONFIG->{linkflags}};
+    my @flags = grep { !/^-l/ } @{$CONFIG->{linkflags}};
+
     run(
         $CONFIG->{linker},
-        @{$CONFIG->{linkflags}},
+        @flags,
         "-o", $tmp,
         @valid_objects,
+        @libs,
     );
 
     rename($tmp, $OUTPUT)
