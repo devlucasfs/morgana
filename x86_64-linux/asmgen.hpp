@@ -3,6 +3,10 @@
 #ifndef MORGANA_X86_64_LINUX_ASMGEN
 #define MORGANA_X86_64_LINUX_ASMGEN
 
+#ifdef _WIN32
+#include <filesystem>
+#include <process.h>   // _getpid
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -760,6 +764,34 @@ protected:
 
     virtual void grow_stack(std::size_t n) { I("subq", imm(static_cast<long long>(n)), "%rsp"); }
 
+#ifdef _WIN32
+    // Windows has no open_memstream: the body goes to a temporary file in %TEMP%,
+    // which the C runtime deletes when it is closed ("D"), and is read back.
+    static std::FILE* open_temp_body() {
+        static unsigned counter = 0;
+        auto path = std::filesystem::temp_directory_path()
+                  / ("morgana-" + std::to_string(_getpid()) + "-" + std::to_string(counter++) + ".s");
+        return _wfopen(path.c_str(), L"w+bD");
+    }
+
+    void open_body() {
+        out_file = output;
+        output   = open_temp_body();
+        if(! output ) throw std::runtime_error("codegen: cannot create a temporary file");
+    }
+
+    std::string close_body() {
+        std::fflush(output);
+        long size = std::ftell(output);
+        std::rewind(output);
+        std::string body(size > 0 ? static_cast<std::size_t>(size) : 0, '\0');
+        if( std::fread(body.data(), 1, body.size(), output) != body.size() )
+            throw std::runtime_error("codegen: cannot read the temporary file back");
+        std::fclose(output);
+        output = out_file;
+        return body;
+    }
+#else
     void open_body() {
         out_file = output;
         output   = open_memstream(&body_text, &body_size);
@@ -774,6 +806,7 @@ protected:
         body_text = nullptr;
         return body;
     }
+#endif
 
     // the entrypoint isn't called by a function: it has its own start and end
     virtual void open_entry() {
