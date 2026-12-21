@@ -554,15 +554,20 @@ llvm::windows {
    }
 }
 
-// Microcontrollers (`--larch:<chip>`), bare metal: the board support is in the IR (llvm/boards),
-// the linker script ({ld_script}) is made by Morgana from the chip's memories. Gives the ELF, the
-// raw image to write at the start of the flash ({bin}) and an Intel HEX ({hex}).
+// Bare metal: a chip (`--larch:<chip>`, {board} "yes") or a core alone (`--larch:<core>`, e.g.
+// armv7em+fp, {board} "no"). A chip's board support is in the IR (llvm/boards) and its linker script
+// ({ld_script}) is made by Morgana from the chip's memories: native-bin gives the ELF, the raw image
+// to write at the start of the flash ({bin}) and an Intel HEX ({hex}). A core gives a static library
+// to link with the startup and linker script of any chip that has it (see llvm/behaviour.hpp).
 llvm::no_os {
    dependencies {
        opt            => llvm_tools
        llc            => llvm_tools
-       "ld.lld"       => lld
-       "llvm-objcopy" => llvm_tools
+       "llvm-ar"      => llvm_tools
+       when $board -eq "yes" {
+           "ld.lld"       => lld
+           "llvm-objcopy" => llvm_tools
+       }
    }
 
    runner native_bin {
@@ -575,6 +580,12 @@ llvm::no_os {
        `ld.lld --gc-sections -T {ld_script} {obj} {rtlib} -o {elf}`
        `llvm-objcopy -O binary {elf} {bin}`
        `llvm-objcopy -O ihex {elf} {hex}`
+   }
+
+   // Static library (.a) of a core: __carla_start, and the __carla_board_* it needs from the user.
+   runner static_archive {
+       `opt -O3 {asm} | llc -O3 {llc_flags} -function-sections -data-sections -filetype=obj -o {obj}`
+       `rm -f {archive} && llvm-ar rcs {archive} {obj}`
    }
 }
 

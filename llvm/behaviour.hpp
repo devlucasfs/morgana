@@ -41,6 +41,7 @@ public:
 
     void build(char *sake, std::filesystem::path path, std::string output, std::string extra) override {
         if( larch.chip ) return build_chip(sake, path, output);
+        if( larch.core ) return build_core(sake, path, output);
 
         const larch_t host  = larch_t::host();
         const bool windows  = larch.os == "windows";
@@ -89,25 +90,54 @@ private:
     struct glibc_t { std::string dir, crt1, crti, crtn; };
 
     // ---------------------------------------------------------
-    // A chip (`llvm@stm32f405`): runners of `llvm::no_os` (bare metal: the linker script made
-    // here) or `llvm::esp_idf` (an ESP-IDF project made here, with the program as a library).
+    // A bare core (`llvm@armv7em+fp`): Carla's code for any chip with that core, as a static
+    // library (`llvm::no_os::static_archive`). The rest is the user's (startup, linker script,
+    // vendor HAL): it calls `__carla_start` and gives `__carla_board_write`, `__carla_board_alloc`
+    // and `__carla_board_free`; memcpy & co. and the runtime routines (__aeabi_*) come from its
+    // toolchain (newlib, libgcc).
+    // ---------------------------------------------------------
+
+    void build_core(char *sake, const std::filesystem::path& path, const std::string& output) {
+        const core_t& c = *larch.core;
+        if( output != "static-archive" )
+            throw std::runtime_error("llvm@" + c.name + " is a bare core, with no board to make a " + output
+                + " for: use the static-archive output and link it with the startup and linker script of "
+                  "your chip, or a chip (e.g. --larch:stm32f405)");
+
+        auto p = [&](const char* f) { return (path / f).string(); };
+        SamarState *samar = __samar_load(sake);
+        auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
+        push("asm", p("asm.s")); push("obj", p("m.o")); push("archive", p("archive.a"));
+        push("larch", c.name);   push("triple", c.triple); push("board", "no");
+        push("llc_flags", "-mtriple=" + c.triple + " " + c.llc);
+        push("rtlib", "");
+        __samar_call_runner(samar, (char*) "llvm::no_os::static_archive");
+    }
+
+    // ---------------------------------------------------------
+    // A chip (`llvm@stm32f405`): its core and its board. Runners of `llvm::no_os` (bare metal: the
+    // linker script made here) or `llvm::esp_idf` (an ESP-IDF project made here, with the program
+    // as a library).
     // ---------------------------------------------------------
 
     void build_chip(char *sake, const std::filesystem::path& path, const std::string& output) {
         const chip_t& c = *larch.chip;
+        const core_t& core = *larch.core;
         if( output != "native-bin" )
-            throw std::runtime_error(std::string("llvm@") + c.name + " only makes native-bin (a firmware)");
+            throw std::runtime_error(std::string("llvm@") + c.name + " only makes native-bin (a firmware); "
+                "for a library of its core use --larch:" + core.name + " with static-archive");
 
         // -mtriple: with the triple only in the module, llc calls __truncdfsf2 & co. on the eabihf
         // core with the floats in VFP registers, which no libgcc or compiler-rt takes there; with
         // it, the EABI's __aeabi_d2f & co., always with the floats in core registers.
         auto p = [&](const char* f) { return (path / f).string(); };
-        std::string rtlib = chip_rtlib(c).value_or("");
+        std::string rtlib = core_rtlib(core).value_or("");
 
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
         push("asm", p("asm.s")); push("obj", p("m.o"));
-        push("larch", c.name);   push("triple", c.triple); push("llc_flags", std::string("-mtriple=") + c.triple + " " + c.llc);
+        push("larch", c.name);   push("triple", core.triple); push("board", "yes");
+        push("llc_flags", "-mtriple=" + core.triple + " " + core.llc);
         push("rtlib", rtlib.empty() ? "" : sh_quote(rtlib));
 
         if( c.idf ) {
@@ -123,7 +153,7 @@ private:
         write_linker_script(c, path / "board.ld");
         push("ld_script", p("board.ld"));
         push("elf", p("firmware.elf")); push("bin", p("firmware.bin")); push("hex", p("firmware.hex"));
-        push("cpu_flags", gcc_cpu(c));
+        push("cpu_flags", core.gcc);
         __samar_call_runner(samar, (char*) "llvm::no_os::native_bin");
     }
 
@@ -180,26 +210,17 @@ private:
         write_file(idf / "main" / "carla.c", "/* app_main is in libcarla.a */\n");
     }
 
-    // gcc's flags of the core, to find its libgcc among the multilibs
-    static std::string gcc_cpu(const chip_t& c) {
-        std::string a = c.arch;
-        if( a == "armv7m" )  return "-mthumb -mcpu=cortex-m3";
-        if( a == "armv7em" ) return "-mthumb -mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16";
-        return "-march=rv32imc -mabi=ilp32";
-    }
-
     // The runtime of the core (__aeabi_dadd and the other float and 64-bit routines that llc calls):
     // MORGANA_RTLIB when set, the libgcc of a gcc for it, or clang's compiler-rt.
-    static std::optional<std::string> chip_rtlib(const chip_t& c) {
+    static std::optional<std::string> core_rtlib(const core_t& c) {
         if( const char* env = std::getenv("MORGANA_RTLIB"); env && *env ) return std::string(env);
-        const bool arm = std::string(c.arch).rfind("armv", 0) == 0;
         std::vector<std::string> cmds;
-        if( arm ) cmds.push_back("arm-none-eabi-gcc " + gcc_cpu(c) + " -print-libgcc-file-name");
+        if( c.arm ) cmds.push_back("arm-none-eabi-gcc " + c.gcc + " -print-libgcc-file-name");
         else {
-            cmds.push_back("riscv32-esp-elf-gcc " + gcc_cpu(c) + " -print-libgcc-file-name");
-            cmds.push_back("riscv64-unknown-elf-gcc " + gcc_cpu(c) + " -print-libgcc-file-name");
+            cmds.push_back("riscv32-esp-elf-gcc " + c.gcc + " -print-libgcc-file-name");
+            cmds.push_back("riscv64-unknown-elf-gcc " + c.gcc + " -print-libgcc-file-name");
         }
-        cmds.push_back(std::string("clang --target=") + c.triple + " --rtlib=compiler-rt -print-libgcc-file-name");
+        cmds.push_back("clang --target=" + c.triple + " --rtlib=compiler-rt -print-libgcc-file-name");
         for( const auto& cmd : cmds )
             if( auto r = command_output(cmd); r && is_file(*r) ) return *r;
         return std::nullopt;
