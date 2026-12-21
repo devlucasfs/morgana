@@ -3,7 +3,8 @@
 #include "src/externs.hpp"
 
 class avr_atmega328p_behaviour : public behaviour_interface_methods {
-    using behaviour_interface_methods::behaviour_interface_methods;
+public:
+    avr_atmega328p_behaviour() { index_sz = 2; }   // AVR: 16-bit int and pointers, as in its asmgen (size_of)
 
     void build(char *sake, std::filesystem::path path, std::string output, std::string extra="arduino") override {
         auto path_elf  = path / "avr.elf",

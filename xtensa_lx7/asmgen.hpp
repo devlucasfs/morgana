@@ -10,9 +10,15 @@
 #include <vector>
 
 #include "src/codegen/interface.hpp"
+#include "src/codegen/passes.hpp"
+#include "src/codegen/regalloc.hpp"
+#include "src/codegen/half/half.hpp"
 
 /*
- * Xtensa LX7 (ESP32-S3) / GNU as backend, CALL0 ABI (no register windows).
+ * Xtensa LX7 (ESP32-S3) / GNU as backend, WINDOWED ABI (CALL8), the ABI of ESP-IDF: its ROM, its
+ * libc and the task that calls app_main all use register windows, and so do the window spills
+ * of every interrupt, which take a1 / a9 as stack pointers (CALL0 code in there gets its a1 / a9
+ * clobbered and crashes on the first tick).
  *
  * The parser only hands over NAMES and TYPES. Everything physical lives here:
  *
@@ -23,22 +29,23 @@
  *         first operand  = (a2, a3)     second operand = (a4, a5)     result = (a2, a3)
  *         scratch for the 64-bit paths: a6, a7, a9
  *     add / sub / mul / and / or / xor / shifts / comparisons are open-coded; div / rem call
- *     libgcc (__divdi3, __udivdi3, __moddi3, __umoddi3), which take and return (a2,a3) /
- *     (a4,a5) in CALL0. `mul` needs the MUL32H option (muluh), the LX7 of the ESP32-S3 has it.
+ *     libgcc (__divdi3, __udivdi3, __moddi3, __umoddi3) with call8. `mul` needs the MUL32H option (muluh), the LX7 of the ESP32-S3 has it.
  *     A 32-bit value used where a 64-bit one is expected is extended by ITS signedness;
  *     the other way around (64 -> 32) is only allowed through `cast` (it keeps the low word);
  *   - Xtensa loads/stores only take UNSIGNED immediate offsets (l32i: 0..1020, l16: 0..510,
  *     l8: 0..255), so there is no "negative rbp" frame. Instead a15 is the frame pointer and
- *     points to the LOW end of the frame; every slot lives at a15 + off (off > 0).
- *         a15+0  : saved a0 (return address)
- *         a15+4  : saved caller's a15
- *         a15+8… : slots
- *     The frame size is only known at the end of the function, so the prologue uses
- *     `movi a8, .LFRAME<n>` and the epilogue `.set`s it. Offsets out of the immediate
- *     range are materialised in a11 automatically.
- *   - CALL0 calling convention: a2..a7 carry the arguments, the rest goes to the stack at
- *     sp+0, sp+4, ... at the call. Return in a2 (a2:a3 for 64 bits). a0 = return address,
- *     a1 = sp, a12..a15 are callee-saved. A 64-bit argument takes two consecutive words and
+ *     points to the LOW end of the frame (a15 = a1 outside of a call); every slot lives at
+ *     a15 + off (off >= 0). The frame size is only known at the end of the function and `entry`
+ *     wants a number, so the prologue is `entry a1, 32` (those 32 bytes, at the top of the
+ *     frame, are the window save areas), then `movi a8, .LFRAME<n>` + `movsp` (movsp, not a
+ *     plain write of a1: the alloca exception keeps the caller's spilled registers right), and
+ *     the epilogue `.set`s it and returns with `retw`. Offsets out of the immediate range are
+ *     materialised in a11 automatically.
+ *   - CALL8 calling convention: the callee sees the arguments in a2..a7 (the caller puts them
+ *     in a10..a15), the rest goes to the stack at sp+0, sp+4, ... at the call; the callee
+ *     finds them above its frame and the 32 bytes of save areas. Return in a2 (a2:a3), seen
+ *     by the caller in a10 (a10:a11). call8 keeps the caller's a0..a7 and destroys a8..a15,
+ *     so a15 is set again after every call. A 64-bit argument takes two consecutive words and
  *     starts on an EVEN word (a2/a4/a6, or an 8-aligned stack offset); an argument that does
  *     not fit entirely in registers goes to the stack, and so does everything after it.
  *     A function that returns a tuple gets a hidden pointer in a2 (sret). A tuple ARGUMENT is
@@ -50,6 +57,12 @@
  *     a2  accumulator / result        a3  second operand (32-bit paths)
  *     a4  address                     a8  memory-to-memory copy
  *     a10 call target / loc_set value a11 address scratch used by the offset-range fixups
+ *
+ * Registers of values (src/codegen/regalloc.hpp): scalars of up to 4 bytes whose address is
+ * never taken can live in a12, a13, a14 (lost in a call: call8 hands a8..a15 to the callee) or
+ * in a0, which call8 keeps: the function keeps the return address in the frame meanwhile. A
+ * register holds the value extended by the signedness of its type, as a slot loads it. A
+ * comparison that only feeds the branch after it is that branch (blt, bgeu, ...).
  *
  * How a name is read:
  *   - a normal slot (alloc / call result / load / ...) is read as its CONTENTS, extended to
@@ -69,8 +82,8 @@
  *          vreg: no SIMD here, so it throws.
  *
  * Needs the 32-bit mul/div and sign-extend options, which the LX7 in the ESP32-S3 has.
- * Branches are relaxed by the assembler (bnez etc. have a short range), calls use call0 /
- * callx0 and so every function is aligned to 4 bytes.
+ * Branches are relaxed by the assembler (bnez etc. have a short range), calls use call8 /
+ * callx8 and so every function is aligned to 4 bytes.
  */
 class xtensa_lx7 : public codegen_interface_methods {
 public:
@@ -87,6 +100,7 @@ private:
         long        off  = 0;     // the slot starts at off(a15)
         bool        addr = false; // `ptr_to` result: reads as the address of the slot
         std::size_t slot_bytes = 0;
+        int         reg  = -1;    // lives in a<reg> instead of the frame
     };
 
     std::unordered_map<std::string, Entry>            vars;      // reset at every function
@@ -102,6 +116,162 @@ private:
     long               sret_off = 0;
     std::vector<Entry> param_slots;
 
+    const Ins*  prog = nullptr;
+    std::size_t pc = 0;
+
+    // registers of the current function (see src/codegen/regalloc.hpp)
+    regalloc::Plan     plan;
+    std::vector<Entry> by_slot;       // storage of every slot of the plan
+    std::size_t        fn_first = 0;  // index of the prologue
+    long               a0_at = -1;    // where a0 (the return address) waits when a0 holds a value
+    long               a0v_at = -1;   // where that value waits while a movsp runs (see adj_sp)
+    std::size_t        branch_done = static_cast<std::size_t>(-1);  // made by the comparison before it
+
+    static const regalloc::Pools& pools() {
+        static const regalloc::Pools p{ { 12, 13, 14 }, { 0 }, {}, {} };
+        return p;
+    }
+
+    // instructions that call a routine (libgcc's 64-bit division, every float operation), which
+    // loses a8..a15
+    static bool calls_routine(const Instruction& in) {
+        if( auto* c = std::get_if<struct cast_op>(&in) ) return is_float(c->from) || is_float(c->to);
+        auto* b = std::get_if<struct binary_op>(&in);
+        if(! b ) return false;
+        if( is_float_op(b->op) ) return true;
+        if( is_tuple(b->operand) || is_void(b->operand) || size_of(b->operand) != 8 ) return false;
+        return b->op == "sdiv" || b->op == "udiv" || b->op == "srem" || b->op == "urem";
+    }
+
+    // ───────────── floats: libgcc's soft-float routines (and newlib's fmod) ─────────────
+    //
+    // A f32 is its 32 bits (a word), a f64 its 64 bits (a pair, like an i64). Every operation is
+    // a call8 with the arguments in a10.. and the answer in a10 (a10:a11).
+
+    // A f16 is computed as a f32 (one rounding at the end, as aarch64 does) through the routines
+    // of src/codegen/half: put in the program the first time they are needed
+    bool wrote_half = false;
+    void need_half() {
+        if( wrote_half ) return;
+        wrote_half = true;
+        bool old = into;
+        into = false;
+        emit(".pushsection .text.carla_half, \"ax\"\n%s.popsection\n", half_routines::xtensa);
+        into = old;
+    }
+
+    // a f16 operand -> its f32 in a<r> (a call: only a0..a7 survive it, a2 / a3 are the routine's)
+    void half_in(int r, const Operand& o) {
+        need_half();
+        load_operand(ACC, o);
+        routine("__carla_h2f", 1);
+        if( r != A2 ) I("mov", rn(static_cast<R>(r)), "a2");
+    }
+
+    // a routine whose `words` words of arguments are in a2..; its answer goes to a2 (a2:a3)
+    void routine(const char* fn, int words) {
+        for( int w = 0; w < words; w++ ) I("mov", rn(static_cast<R>(A10 + w)), rn(static_cast<R>(A2 + w)));
+        I("call8", fn);
+        I("mov", "a2", "a10");
+        I("mov", "a3", "a11");
+        after_call();
+    }
+
+    // the value -> a<r> (f32) or a<r>:a<r+1> (f64, and 64-bit integers)
+    void fload(int r, const Operand& o, const Ty& t) {      // (an int: `R` is declared below)
+        if( size_of(t) == 8 ) load_operand64(static_cast<R>(r), static_cast<R>(r + 1), o);
+        else                  load_operand(static_cast<R>(r), o);
+    }
+
+    // a2 (a2:a3) -> the result
+    void fstore(const Entry& d) {
+        if( wide(d.type) ) st64(A2, A3, "a15", d.off);
+        else               store_slot(ACC, d, d.slot_bytes);
+    }
+
+    void float_op(const binary_op_t& op) {
+        const Ty& t = op.operand;
+        const std::size_t size = size_of(t);
+        if( size != 2 && size != 4 && size != 8 ) throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by xtensa_lx7 yet");
+        const bool dbl = size == 8, hlf = size == 2;
+        const std::string& o = op.op;
+
+        if( hlf ) {                         // both as f32: a6 keeps the first through the second call
+            half_in(A6, op.a);
+            half_in(A3, op.b);
+            I("mov", "a2", "a6");
+        } else {
+            fload(A2, op.a, t);
+            fload(dbl ? A4 : A3, op.b, t);
+        }
+
+        Entry d = make_result(op.result);
+        if( is_comparison_op(o) ) {
+            // libgcc's answer, compared with 0. A NaN makes them all false, but fne
+            static const std::unordered_map<std::string, std::pair<const char*, const char*>> cmp = {
+                { "feq", { "eq", "beqz" } }, { "fne", { "ne", "bnez" } }, { "flt", { "lt", "bltz" } },
+                { "fle", { "le", "blez" } }, { "fgt", { "gt", "bgtz" } }, { "fge", { "ge", "bgez" } } };
+            const auto& c = cmp.at(o);
+            routine(("__" + std::string(c.first) + (dbl ? "df2" : "sf2")).c_str(), dbl ? 4 : 2);
+            I("movi", "a4", "1");
+            if( o == "fle" )      { I("blti", "a2", "1", "1f"); }      // a2 <= 0
+            else if( o == "fgt" ) { I("bgei", "a2", "1", "1f"); }      // a2 > 0
+            else                  I(c.second, "a2", "1f");
+            I("movi", "a4", "0");
+            local_label("1");
+            I("mov", "a2", "a4");
+            store_slot(ACC, d, d.slot_bytes);
+        } else {
+            static const std::unordered_map<std::string, const char*> fn = {
+                { "fadd", "add" }, { "fsub", "sub" }, { "fmul", "mul" }, { "fdiv", "div" } };
+            if( o == "frem" ) routine(dbl ? "fmod" : "fmodf", dbl ? 4 : 2);     // exact, as in C
+            else              routine(("__" + std::string(fn.at(o)) + (dbl ? "df3" : "sf3")).c_str(), dbl ? 4 : 2);
+            if( hlf ) routine("__carla_f2h", 1);
+            fstore(d);
+        }
+        vars[op.dst] = d;
+    }
+
+    void float_cast(const cast_op_t& op) {
+        const Operand src{ op.src, false };
+        Entry d = make_result(op.to);
+        const std::size_t from = size_of(op.from), to = d.slot_bytes;
+        for( const Ty* t : { &op.from, &op.to } )
+            if( is_float(*t) && size_of(*t) != 2 && size_of(*t) != 4 && size_of(*t) != 8 )
+                throw std::runtime_error("codegen: " + type_name(*t) + " isn't supported by xtensa_lx7 yet");
+        if( (is_float(op.from) && from == 2) || (is_float(op.to) && to == 2) ) need_half();
+
+        if( op.from.kind == op.to.kind ) {
+            fload(A2, src, op.from);
+        } else if(! is_float(op.from) ) {                     // integer -> float
+            const bool sg = is_signed_kind(op.from.kind), big = from == 8;
+            if( big ) load_operand64(A2, A3, src);
+            else      load_operand(ACC, src);                 // extended by its own signedness
+            // a f16 comes from the f64: one rounding (an integer that two would get wrong is
+            // beyond the biggest f16 anyway)
+            const std::string fn = std::string("__float") + (sg ? "" : "un") + (big ? "di" : "si") + (to == 4 ? "sf" : "df");
+            routine(fn.c_str(), big ? 2 : 1);
+            if( to == 2 ) routine("__carla_d2h", 2);
+        } else if(! is_float(op.to) ) {                       // float -> integer, towards zero
+            const bool sg = is_signed_kind(op.to.kind), big = to == 8;
+            if( from == 2 ) half_in(A2, src);
+            else            fload(A2, src, op.from);
+            const std::string fn = std::string("__fix") + (sg ? "" : "uns") + (from == 8 ? "df" : "sf") + (big ? "di" : "si");
+            routine(fn.c_str(), from == 8 ? 2 : 1);
+        } else if( from == 2 ) {                              // f16 -> f32 / f64: exact
+            half_in(A2, src);
+            if( to == 8 ) routine("__extendsfdf2", 1);
+        } else if( to == 2 ) {                                // f32 / f64 -> f16: one rounding
+            fload(A2, src, op.from);
+            routine(from == 4 ? "__carla_f2h" : "__carla_d2h", from == 8 ? 2 : 1);
+        } else {                                              // f32 <-> f64
+            fload(A2, src, op.from);
+            routine(from == 4 ? "__extendsfdf2" : "__truncdfsf2", from == 8 ? 2 : 1);
+        }
+        fstore(d);
+        vars[op.dst] = d;
+    }
+
     enum R { A0, A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15 };
 
     static constexpr R ACC = A2;   // accumulator / return value
@@ -111,7 +281,8 @@ private:
     static constexpr R TGT = A10;  // call target / loc_set value
     static constexpr R SCR = A11;  // offset-range scratch
 
-    static constexpr long SAVE_AREA = 8;   // saved a0 + saved a15
+    static constexpr long SAVE_AREA = 0;   // nothing: the window keeps a0, the frame is rebuilt from a1
+    static constexpr long WIN_AREA  = 32;  // `entry a1, 32`: the base and extra save areas of the windows
 
     static std::size_t align_up(std::size_t v, std::size_t a) {
         return (v + a - 1) & ~(a - 1);
@@ -210,6 +381,34 @@ private:
         return e;
     }
 
+    // the storage of slot `id` of the plan: a register, or a new place in the frame
+    Entry make_slot(const Ty& t, int id) {
+        if( id < 0 || id >= static_cast<int>(plan.slots.size()) ) return make_slot(t);
+        const auto& slot = plan.slots[id];
+        if( slot.same_as >= 0 ) {
+            const Entry& shared = by_slot[slot.same_as];
+            if( shared.reg >= 0 || shared.slot_bytes ) return by_slot[id] = shared;
+            return by_slot[id] = make_slot(t);      // not made yet: the store after it copies
+        }
+        Entry e;
+        if( slot.reg >= 0 ) {
+            e.type       = t;
+            e.slot_bytes = size_of(t);
+            e.reg        = slot.reg;
+        } else e = make_slot(t);
+        return by_slot[id] = e;
+    }
+
+    // the storage of the value that the current instruction makes
+    Entry make_result(const Ty& t) {
+        const std::size_t at = pc - fn_first;
+        return make_slot(t, pc >= fn_first && at < plan.of_ins.size() ? plan.of_ins[at] : -1);
+    }
+
+    bool fused(std::size_t at) const {
+        return at >= fn_first && at - fn_first < plan.fused.size() && plan.fused[at - fn_first];
+    }
+
     const Entry& var(const std::string& name) const {
         auto it = vars.find(name);
         if( it == vars.end() )
@@ -225,10 +424,10 @@ private:
 
     // ───────────── memory access (unsigned immediate offsets only) ─────────────
 
-    static void need_scalar(std::size_t size) {
+    void need_scalar(std::size_t size) const {
         if( size > 4 )
             throw std::runtime_error("codegen: a 64-bit value can't be used as a 32-bit one here "
-                                     "(use `cast` to truncate it)");
+                                     "(use `cast` to truncate it), in " + current);
     }
 
     // brings `off(base)` inside the instruction's immediate range, using a11 if needed
@@ -280,12 +479,39 @@ private:
         st(hi, 4, base, off + 4);
     }
 
+    // A 64-bit slot read where 32 bits are wanted gives its low word (as the LLVM backend's coerce):
+    // `ptr + u64` (Carla's pointer arithmetic, whose offsets are 64-bit) is a 32-bit address here.
     void load_slot(R r, const Entry& e) {
-        ld(r, size_of(e.type), is_signed_kind(e.type.kind), "a15", e.off);
+        if( e.reg >= 0 ) { if( r != e.reg ) I("mov", rn(r), rn(static_cast<R>(e.reg))); return; }
+        std::size_t size = size_of(e.type);
+        ld(r, size == 8 && !is_tuple(e.type) ? 4 : size, is_signed_kind(e.type.kind), "a15", e.off);
     }
 
+    // a register keeps the value extended by its type, as load_slot would read it from memory
     void store_slot(R r, const Entry& e, std::size_t size) {
+        if( e.reg >= 0 ) {
+            const R d = static_cast<R>(e.reg);
+            if( r != d ) I("mov", rn(d), rn(r));
+            normalize(d, e.slot_bytes, is_signed_kind(e.type.kind));
+            return;
+        }
         st(r, size, "a15", e.off);
+    }
+
+    // the 4 bytes kept in a name (a pointer, when `via_lea` is false)
+    void load_word(R r, const Entry& e) {
+        if( e.reg >= 0 && ! e.addr ) { if( r != e.reg ) I("mov", rn(r), rn(static_cast<R>(e.reg))); }
+        else                         ld(r, 4, false, "a15", e.off);
+    }
+
+    // the register that holds the operand: its own, or `r` with it loaded
+    R in(R r, const Operand& op) {
+        if(! op.literal ) {
+            const Entry& e = var(op.text);
+            if( e.reg >= 0 && ! e.addr ) return static_cast<R>(e.reg);
+        }
+        load_operand(r, op);
+        return r;
     }
 
     // r = a15 + off
@@ -298,16 +524,31 @@ private:
         }
     }
 
+    // a1 only moves through movsp: if the caller's registers were spilled below the old sp, the
+    // alloca exception moves them below the new one (the window spills read [a1 - 12]).
+    // That exception reads the call size in the top bits of a0: when a0 holds a value, the return
+    // address goes back into a0 for the movsp. a1 is the frame (a15 may be a callee's register
+    // here) moved by `delta` around the call: it is below the frame by the area while it runs
     void adj_sp(long delta) {
         if( delta == 0 ) return;
 
-        if( delta >= -128 && delta <= 127 ) {
-            I("addi", "a1", "a1", n(delta));
-        } else {
-            I("movi", rn(SCR), n(delta));
-            I("add",  "a1", "a1", rn(SCR));
+        const long before = delta < 0 ? 0 : delta, after = delta < 0 ? -delta : 0;
+        if( a0_at >= 0 ) {
+            st(A0, 4, "a1", a0v_at + before);
+            ld(A0, 4, false, "a1", a0_at + before);
         }
+        if( delta >= -128 && delta <= 127 ) {
+            I("addi", "a8", "a1", n(delta));
+        } else {
+            I("movi", "a8", n(delta));
+            I("add",  "a8", "a1", "a8");
+        }
+        I("movsp", "a1", "a8");
+        if( a0_at >= 0 ) ld(A0, 4, false, "a1", a0v_at + after);
     }
+
+    // after a call8 (a8..a15 are the callee's old a0..a7)
+    void after_call() { I("mov", "a15", "a1"); }
 
     void load_imm(R r, long long v) {
         if( v < INT32_MIN || v > 0xFFFFFFFFLL )
@@ -434,10 +675,12 @@ private:
     }
 
     void call_common(const std::string& dst, const Ty& ret, const std::vector<Operand>& args,
+                     const std::vector<Ty>& types,
                      bool sret, const std::string* direct, const Entry* target, bool target_lea) {
         static const R ARG[6] = { A2, A3, A4, A5, A6, A7 };
 
-        // parameter types: the declared signature if it is a direct call, the operands otherwise
+        // parameter types: the declared signature if it is a direct call, else the types the parser
+        // gave the arguments, else the operands
         const std::vector<Ty>* sig = nullptr;
         if( direct ) {
             auto it = sigs.find(resolve(*direct));
@@ -446,13 +689,14 @@ private:
 
         std::vector<Ty> pt;
         for( std::size_t k = 0; k < args.size(); k++ )
-            pt.push_back(sig && k < sig->size() ? (*sig)[k] : operand_ty(args[k]));
+            pt.push_back(sig && k < sig->size() ? (*sig)[k]
+                       : k < types.size() && types[k].kind != morgana_type::unknown ? types[k] : operand_ty(args[k]));
 
         const std::vector<ArgLoc> locs = arg_layout(pt, sret);
 
         Entry d;
         const bool has_ret = ! is_void(ret);
-        if( has_ret ) d = make_slot(ret);
+        if( has_ret ) d = make_result(ret);
 
         long stack_bytes = 0;
         for( const ArgLoc& l : locs )
@@ -475,24 +719,32 @@ private:
             }
         }
 
-        if( target ) {
-            if( target_lea ) lea(TGT, target->off);
-            else             ld(TGT, 4, false, "a15", target->off);
-        }
-
+        int words = sret ? 1 : 0;
         for( std::size_t k = 0; k < args.size(); k++ ) {
             if(! locs[k].reg ) continue;
 
             if( locs[k].wide ) load_operand64(ARG[locs[k].w], ARG[locs[k].w + 1], args[k]);
             else               load_operand(ARG[locs[k].w], args[k]);
+            words = std::max(words, locs[k].w + (locs[k].wide ? 2 : 1));
         }
 
         if( sret ) lea(A2, d.off);
 
-        if( direct ) I("call0", resolve(*direct));
-        else         I("callx0", rn(TGT));
+        // the target in a9 (not an argument register; ld may use a11, still free here), then the
+        // arguments from a2.. to the callee's a2.. (our a10..)
+        if( target ) {
+            if( target_lea ) lea(A9, target->off);
+            else             load_word(A9, *target);
+        }
+        for( int w = 0; w < words; w++ ) I("mov", rn(static_cast<R>(A10 + w)), rn(static_cast<R>(A2 + w)));
 
+        if( direct ) I("call8", resolve(*direct));
+        else         I("callx8", "a9");
+
+        I("mov", "a2", "a10");
+        I("mov", "a3", "a11");
         adj_sp(area);
+        after_call();
 
         if( has_ret && ! is_tuple(ret) ) {
             if( wide(ret) ) st64(A2, A3, "a15", d.off);
@@ -574,10 +826,14 @@ private:
             local_label("2");
         }
         else if( o == "sdiv" || o == "udiv" || o == "srem" || o == "urem" ) {
-            // libgcc: (a2,a3) / (a4,a5) -> (a2,a3), exactly where we already have them
+            // libgcc: (a2,a3) / (a4,a5) -> (a2,a3), through call8's a10..a13
             const char* fn = o == "sdiv" ? "__divdi3"  : o == "udiv" ? "__udivdi3"
                            : o == "srem" ? "__moddi3"  : "__umoddi3";
-            I("call0", fn);
+            I("mov", "a10", "a2"); I("mov", "a11", "a3");
+            I("mov", "a12", "a4"); I("mov", "a13", "a5");
+            I("call8", fn);
+            I("mov", "a2", "a10"); I("mov", "a3", "a11");
+            after_call();
         }
         else if( o == "eq" || o == "ne" ) {
             cmp = true;
@@ -621,9 +877,9 @@ private:
             throw std::runtime_error("codegen: unknown binary operation '" + o + "'");
         }
 
-        Entry d = make_slot(op.result);
+        Entry d = make_result(op.result);
 
-        if( cmp ) st(A6, d.slot_bytes, "a15", d.off);   // u8
+        if( cmp ) store_slot(A6, d, d.slot_bytes);      // u8
         else      st64(A2, A3, "a15", d.off);
 
         vars[op.dst] = d;
@@ -730,12 +986,60 @@ private:
 public:
     using codegen_interface_methods::codegen_interface_methods;
 
+    // The passes of src/codegen/passes.hpp. No `vsum`: the LX7 has no vectors for it.
+    // `select` is a conditional move (moveqz, in the core of the ISA).
+    void program(Ins& ins) override {
+        ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
+                                    ir_passes::Options{ .vector_sums = false, .selects = true });
+        prog = &ins;
+    }
+
+    void at(std::size_t i) override { pc = i; }
+
+    // made by the optimizer: cond ? a : b. The test goes to a10 first, because the 64-bit paths
+    // use a6, a7 and a9; the values follow and `moveqz` keeps `b` when the test is zero
+    void select_op(select_op_t op) override {
+        const Entry& c = var(op.cond);
+        if( wide(c.type) && ! c.addr ) {
+            ld64(A6, A7, "a15", c.off);
+            I("or", rn(TGT), "a6", "a7");
+        } else {
+            load_operand(TGT, Operand{ op.cond, false });
+        }
+
+        Entry d = make_result(op.type);
+        if( wide(op.type) ) {
+            load_operand64(A2, A3, op.a);
+            load_operand64(A4, A5, op.b);
+            I("moveqz", "a2", "a4", rn(TGT));
+            I("moveqz", "a3", "a5", rn(TGT));
+            st64(A2, A3, "a15", d.off);
+        } else {
+            load_operand(ACC, op.a);
+            load_operand(SEC, op.b);
+            I("moveqz", rn(ACC), rn(SEC), rn(TGT));
+            store_slot(ACC, d, d.slot_bytes);
+        }
+        vars[op.dst] = d;
+    }
+
     void prologue(prologue_t prologue) override {
         stack_sz = SAVE_AREA;
         current  = prologue.identifier;
         vars.clear();
         param_slots.clear();
         sigs[prologue.identifier] = prologue.params;
+
+        std::size_t last = pc;
+        while( ! std::holds_alternative<struct epilogue>(prog->set[last]) ) last++;
+        fn_first = pc;
+        plan = regalloc::Pass(prog->set, pc, last, pools()).run(
+            [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); },
+            regalloc::Features{ .x86_folds = false, .float_registers = false, .half_in_gpr = true,
+                                .a64_addresses = false, .max_size = 4 },
+            calls_routine);
+        by_slot.assign(plan.slots.size(), {});
+        branch_done = static_cast<std::size_t>(-1);
 
         const char *id = c(current);
         const std::string frame = ".LFRAME" + std::to_string(func);
@@ -752,22 +1056,19 @@ public:
 
         into = true;
 
-        const bool entry = current == entrypoint;
-
-        if( entry ) {
-            I("movi", "a8", "-16");
-            I("and",  "a1", "a1", "a8");
-        }
-
+        // app_main too: the IDF calls it with callx8 on a 16-aligned stack
+        I("entry", "a1", n(WIN_AREA));
         I("movi", "a8", frame);
-        I("sub",  "a1", "a1", "a8");
-
-        if(! entry ) {
-            I("s32i", "a0",  "a1", "0");
-            I("s32i", "a15", "a1", "4");
-        }
-
+        I("sub",  "a8", "a1", "a8");
+        I("movsp", "a1", "a8");
         I("mov", "a15", "a1");
+
+        a0_at = -1;
+        if(! plan.used_saved.empty() ) {           // a0 holds a value: the return address waits here
+            a0_at = alloca_bytes(4, 4);
+            a0v_at = alloca_bytes(4, 4);
+            st(A0, 4, "a15", a0_at);
+        }
 
         static const R ARG[6] = { A2, A3, A4, A5, A6, A7 };
 
@@ -784,15 +1085,15 @@ public:
         for( std::size_t k = 0; k < prologue.params.size(); k++ ) {
             const Ty& p = prologue.params[k];
             const ArgLoc& l = locs[k];
-            Entry e = make_slot(p);
+            Entry e = make_slot(p, static_cast<int>(k));
 
             if( l.reg ) {
                 if( l.wide )          st64(ARG[l.w], ARG[l.w + 1], "a15", e.off);
                 else if( is_tuple(p) ) copy(rn(ARG[l.w]), 0, "a15", e.off, e.slot_bytes, align_of(p));
                 else                   store_slot(ARG[l.w], e, e.slot_bytes);
             } else {
-                // incoming stack arguments sit just above this function's frame
-                I("movi", rn(TGT), frame);
+                // incoming stack arguments sit above this function's frame and the save areas
+                I("movi", rn(TGT), frame + "+" + n(WIN_AREA));
                 I("add",  rn(TGT), rn(TGT), "a15");
 
                 if( l.wide ) {
@@ -819,20 +1120,9 @@ public:
 
         into = true;
 
-        if( current == entrypoint ) {
-            // nothing to return to on bare metal: park the core
-            into = false;
-            emit(".LHALT%d:\n", func);
-            into = true;
-            I("j", ".LHALT" + std::to_string(func));
-        } else {
-            I("movi", "a8", ".LFRAME" + std::to_string(func));
-            I("add",  "a8", "a15", "a8");          // a8 = caller's sp
-            I("l32i", "a0",  "a15", "0");
-            I("l32i", "a15", "a15", "4");
-            I("mov",  "a1",  "a8");
-            I("ret");
-        }
+        // app_main too: back to the IDF's main task, which deletes itself
+        if( a0_at >= 0 ) ld(A0, 4, false, "a15", a0_at);
+        I("retw");
 
         into = false;
         emit(".size %s, .-%s\n\n", repeat2(id));
@@ -860,7 +1150,7 @@ public:
     }
 
     void alloc_op(alloc_op_t op) override {
-        vars[op.dst] = make_slot(op.type);
+        vars[op.dst] = make_result(op.type);
     }
 
     void ptr_to_op(ptr_to_op_t op) override {
@@ -868,7 +1158,7 @@ public:
 
         if( op.function ) {
             std::string fn = resolve(op.target);
-            Entry d = make_slot(ptr);
+            Entry d = make_result(ptr);
 
             I("movi", "a2", fn);      // absolute address through the literal pool
             store_slot(ACC, d, 4);
@@ -896,7 +1186,7 @@ public:
     }
 
     void pack_op(pack_op_t op) override {
-        Entry d = make_slot(op.type);
+        Entry d = make_result(op.type);
 
         std::vector<std::size_t> offs;
         tuple_layout(op.type.tuple, nullptr, &offs);
@@ -910,6 +1200,8 @@ public:
             if( s.addr ) {
                 lea(ACC, s.off);
                 st(ACC, 4, "a15", d.off + to);
+            } else if( s.reg >= 0 ) {
+                st(static_cast<R>(s.reg), size_of(el), "a15", d.off + to);
             } else {
                 copy("a15", s.off, "a15", d.off + to, size_of(el), align_of(el));
             }
@@ -935,10 +1227,11 @@ public:
         const Entry& src = var(op.src);
 
         if( op.via_lea ) lea(ACC, src.off);
-        else             ld(ACC, 4, false, "a15", src.off);
+        else             load_word(ACC, src);
 
-        Entry d = make_slot(op.type);
-        copy("a2", 0, "a15", d.off, d.slot_bytes, align_of(op.type));
+        Entry d = make_result(op.type);
+        if( d.reg >= 0 ) ld(static_cast<R>(d.reg), d.slot_bytes, is_signed_kind(d.type.kind), "a2", 0);
+        else             copy("a2", 0, "a15", d.off, d.slot_bytes, align_of(op.type));
         vars[op.dst] = d;
     }
 
@@ -976,18 +1269,17 @@ public:
             load_operand64(A2, A3, op.value);
 
             if( op.via_lea ) lea(ADR, p.off);
-            else             ld(ADR, 4, false, "a15", p.off);
+            else             load_word(ADR, p);
 
             st64(A2, A3, "a4", 0);
             return;
         }
 
-        load_operand(ACC, op.value);
+        const R v = in(ACC, op.value);
 
-        if( op.via_lea ) lea(ADR, p.off);
-        else             ld(ADR, 4, false, "a15", p.off);
-
-        st(ACC, size_of(op.type), "a4", 0);
+        if( op.via_lea ) { lea(ADR, p.off); st(v, size_of(op.type), "a4", 0); }
+        else if( p.reg >= 0 && ! p.addr ) st(v, size_of(op.type), rn(static_cast<R>(p.reg)), 0);
+        else { ld(ADR, 4, false, "a15", p.off); st(v, size_of(op.type), "a4", 0); }
     }
 
     void str_op(str_op_t op) override {
@@ -1014,19 +1306,19 @@ public:
             into = old;
         }
 
-        Entry d = make_slot(make_ty(morgana_type::mptr));
+        Entry d = make_result(make_ty(morgana_type::mptr));
         I("movi", "a2", ".LS" + std::to_string(it->second));
         store_slot(ACC, d, 4);
         vars[op.dst] = d;
     }
 
     void call_op(call_op_t op) override {
-        call_common(op.dst, op.ret, op.args, op.sret, &op.callee, nullptr, false);
+        call_common(op.dst, op.ret, op.args, op.types, op.sret, &op.callee, nullptr, false);
     }
 
     void call_indirect_op(call_indirect_op_t op) override {
         Entry t = var(op.target);
-        call_common(op.dst, op.ret, op.args, op.sret, nullptr, &t, op.via_lea);
+        call_common(op.dst, op.ret, op.args, op.types, op.sret, nullptr, &t, op.via_lea);
     }
 
     void ret_op(ret_op_t op) override {
@@ -1063,12 +1355,13 @@ public:
         load_imm(A2, parse_lit(op.number));
         I("syscall");
 
-        Entry d = make_slot(make_ty(morgana_type::mptr));   // 32-bit result
+        Entry d = make_result(make_ty(morgana_type::mptr));   // 32-bit result
         store_slot(ACC, d, 4);
         vars[op.dst] = d;
     }
 
     void binary_op(binary_op_t op) override {
+        if( is_float_op(op.op) ) { float_op(op); return; }
         if( wide(op.operand) ) { binary64(op); return; }
 
         static const std::unordered_set<std::string> signed_ops   = { "sdiv", "srem", "slt", "sle", "sgt", "sge", "sar" };
@@ -1087,48 +1380,74 @@ public:
         const std::size_t size = size_of(op.operand);
         const bool shift = o == "shl" || o == "shr" || o == "sar";
 
-        load_operand(ACC, op.a);
-        load_operand(SEC, op.b);
-
-        if( signed_ops.count(o) || unsigned_ops.count(o) ) {
+        // the operands where they are, unless the operation wants them cut to `size` first
+        R ra, rb;
+        if( (signed_ops.count(o) || unsigned_ops.count(o)) && size < 4 ) {
             bool sg = signed_ops.count(o) > 0;
+            load_operand(ACC, op.a);
+            load_operand(SEC, op.b);
             normalize(ACC, size, sg);
             if(! shift ) normalize(SEC, size, sg);
+            ra = ACC, rb = SEC;
+        } else {
+            ra = in(ACC, op.a);
+            rb = in(SEC, op.b);
+        }
+        const std::string a = rn(ra), b = rn(rb);
+
+        auto it = cc.find(o);
+        if( it != cc.end() ) {
+            // only the branch right after reads it: that branch is the comparison
+            const auto* br = pc + 1 < prog->set.size() ? std::get_if<struct branch_op>(&prog->set[pc + 1]) : nullptr;
+            if( fused(pc) && br && br->cond == op.dst ) {
+                static const std::unordered_map<std::string, const char*> inverse = {
+                    { "beq", "bne" }, { "bne", "beq" }, { "blt", "bge" }, { "bge", "blt" },
+                    { "bltu", "bgeu" }, { "bgeu", "bltu" } };
+                const char* mn = br->nonzero ? it->second.br : inverse.at(it->second.br);
+                if( it->second.swap ) I(mn, b, a, label_of(br->target));
+                else                  I(mn, a, b, label_of(br->target));
+                branch_done = pc + 1;
+                vars[op.dst] = make_result(op.result);
+                return;
+            }
         }
 
-        if( o == "add" )       I("add",  "a2", "a2", "a3");
-        else if( o == "sub" )  I("sub",  "a2", "a2", "a3");
-        else if( o == "mul" )  I("mull", "a2", "a2", "a3");
-        else if( o == "and" )  I("and",  "a2", "a2", "a3");
-        else if( o == "or" )   I("or",   "a2", "a2", "a3");
-        else if( o == "xor" )  I("xor",  "a2", "a2", "a3");
-        else if( o == "shl" )  { I("ssl", "a3"); I("sll", "a2", "a2"); }
-        else if( o == "shr" )  { I("ssr", "a3"); I("srl", "a2", "a2"); }
-        else if( o == "sar" )  { I("ssr", "a3"); I("sra", "a2", "a2"); }
-        else if( o == "sdiv" ) I("quos", "a2", "a2", "a3");
-        else if( o == "srem" ) I("rems", "a2", "a2", "a3");
-        else if( o == "udiv" ) I("quou", "a2", "a2", "a3");
-        else if( o == "urem" ) I("remu", "a2", "a2", "a3");
+        Entry d = make_result(op.result);
+        const R rd = d.reg >= 0 ? static_cast<R>(d.reg) : ACC;
+        const std::string r = rn(rd);
+
+        if( o == "add" )       I("add",  r, a, b);
+        else if( o == "sub" )  I("sub",  r, a, b);
+        else if( o == "mul" )  I("mull", r, a, b);
+        else if( o == "and" )  I("and",  r, a, b);
+        else if( o == "or" )   I("or",   r, a, b);
+        else if( o == "xor" )  I("xor",  r, a, b);
+        else if( o == "shl" )  { I("ssl", b); I("sll", r, a); }
+        else if( o == "shr" )  { I("ssr", b); I("srl", r, a); }
+        else if( o == "sar" )  { I("ssr", b); I("sra", r, a); }
+        else if( o == "sdiv" ) I("quos", r, a, b);
+        else if( o == "srem" ) I("rems", r, a, b);
+        else if( o == "udiv" ) I("quou", r, a, b);
+        else if( o == "urem" ) I("remu", r, a, b);
         else {
-            auto it = cc.find(o);
             if( it == cc.end() ) throw std::runtime_error("codegen: unknown binary operation '" + o + "'");
 
             // no setcc on Xtensa: a4 = 1, skip the `a4 = 0` when the condition holds
             I("movi", "a4", "1");
-            if( it->second.swap ) I(it->second.br, "a3", "a2", "1f");
-            else                  I(it->second.br, "a2", "a3", "1f");
+            if( it->second.swap ) I(it->second.br, b, a, "1f");
+            else                  I(it->second.br, a, b, "1f");
             I("movi", "a4", "0");
             local_label("1");
-            I("mov", "a2", "a4");
+            I("mov", r, "a4");
         }
 
-        Entry d = make_slot(op.result);
-        store_slot(ACC, d, d.slot_bytes);
+        store_slot(rd, d, d.slot_bytes);
         vars[op.dst] = d;
     }
 
     void cast_op(cast_op_t op) override {
-        Entry d = make_slot(op.to);
+        if( is_float(op.from) || is_float(op.to) ) { float_cast(op); return; }
+        Entry d = make_result(op.to);
 
         if( wide(op.to) ) {
             // anything -> 64 bits: extended by the signedness of the source
@@ -1159,13 +1478,16 @@ public:
     }
 
     void branch_op(branch_op_t op) override {
+        if( branch_done == pc ) return;
         const Entry& e = var(op.cond);
 
         if( wide(e.type) && ! e.addr ) {         // nonzero when either word is
             ld64(A2, A3, "a15", e.off);
             I("or", "a2", "a2", "a3");
         } else {
-            load_operand(ACC, Operand{ op.cond, false });
+            const R c = in(ACC, Operand{ op.cond, false });
+            I(op.nonzero ? "bnez" : "beqz", rn(c), label_of(op.target));
+            return;
         }
 
         I(op.nonzero ? "bnez" : "beqz", "a2", label_of(op.target));
@@ -1182,7 +1504,7 @@ public:
             load_imm(ADR, static_cast<long long>(op.loc.addr));
             ld64(A2, A3, "a4", 0);
 
-            Entry d = make_slot(unsigned_type(64));
+            Entry d = make_result(unsigned_type(64));
             st64(A2, A3, "a15", d.off);
             vars[op.dst] = d;
             return;
@@ -1190,7 +1512,7 @@ public:
 
         loc_read(op.loc);
 
-        Entry d = make_slot(unsigned_type(op.loc.bits));
+        Entry d = make_result(unsigned_type(op.loc.bits));
         store_slot(ACC, d, d.slot_bytes);
         vars[op.dst] = d;
     }
@@ -1230,7 +1552,7 @@ public:
             }
         }
 
-        Entry d = make_slot(op.type);
+        Entry d = make_result(op.type);
         store_slot(ACC, d, d.slot_bytes);
         vars[op.dst] = d;
     }
@@ -1261,7 +1583,8 @@ inline std::size_t xtensa_lx7::size_of(const Ty& t) {
     if( is_tuple(t) ) return tuple_layout(t.tuple);
     if( is_vec(t) )   return t.bits / 8;
     if( is_void(t) )  return 0;
-    if( is_float(t) ) throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by xtensa_lx7 yet");
+    if( is_float(t) && fixed_size(t.kind).value_or(16) > 8 )
+        throw std::runtime_error("codegen: " + type_name(t) + " isn't supported by xtensa_lx7 yet");
     if( auto s = fixed_size(t.kind) ) return *s;
     return 4;   // int, uint, ptr (32-bit machine)
 }

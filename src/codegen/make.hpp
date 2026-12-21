@@ -11,31 +11,50 @@
 #include "./interface.hpp"
 #include "./optimizer.hpp"
 
+// `llvm@stm32f405` -> { "llvm", "stm32f405" }
+inline std::pair<std::string, std::string> split_extensor(const std::string& target) {
+    auto at = target.find('@');
+    if( at == std::string::npos ) return { target, "" };
+    return { target.substr(0, at), target.substr(at + 1) };
+}
+
 std::unique_ptr<codegen_interface_methods> instance(
     std::string target,
     FILE *output
 ) {
-    #define C(name, class_name, _, entry) \
-    case const_hash(name): return std::make_unique<class_name>(output, entry);
+    auto [name, spec] = split_extensor(target);
+    std::unique_ptr<codegen_interface_methods> made;
 
-    switch(const_hash(target.c_str())) {
+    #define C(id, class_name, _, entry) \
+    case const_hash(id): made = std::make_unique<class_name>(output, entry); break;
+
+    switch(const_hash(name.c_str())) {
         EXTENSORS(C)
         default: throw std::runtime_error(target + " isnt a valid extensor");
     }
     #undef C
+
+    made->configure(spec);
+    return made;
 }
 
 std::unique_ptr<behaviour_interface_methods> behaviours(
     std::string target
 ) {
-    #define B(name, _, class_name, entry) \
-    case const_hash(name): return std::make_unique<class_name>();
+    auto [name, spec] = split_extensor(target);
+    std::unique_ptr<behaviour_interface_methods> made;
 
-    switch(const_hash(target.c_str())) {
+    #define B(id, _, class_name, entry) \
+    case const_hash(id): made = std::make_unique<class_name>(); break;
+
+    switch(const_hash(name.c_str())) {
         EXTENSORS(B)
         default: throw std::runtime_error(target + " isnt a valid extensor");
     }
     #undef B
+
+    made->configure(spec);
+    return made;
 }
 
 #define check_it(T, block)                                       \

@@ -30,6 +30,11 @@ public:
 
     virtual ~codegen_interface_methods() = default;
 
+    // `extensor@spec` (e.g. llvm@stm32f405): the machine of an extensor that has many. Before any code.
+    virtual void configure(const std::string& spec) {
+        if( ! spec.empty() ) throw std::runtime_error("this extensor has no `@" + spec + "`");
+    }
+
     __attribute__((format(printf, 2, 3)))
     void emit(const char *fmt, ...) {
         va_list ap;
@@ -130,8 +135,13 @@ public:
         }
     }
 
-    std::size_t index_sz = 8;
+    std::size_t index_sz = 8;       // bytes of int, uint and ptr: Carla's `int` has this size
     std::size_t max_int  = 64;      // bits of the biggest integer that the target can operate
+
+    // `extensor@spec` (e.g. llvm@stm32f405): the machine of an extensor that has many. Before anything.
+    virtual void configure(const std::string& spec) {
+        if( ! spec.empty() ) throw std::runtime_error("this extensor has no `@" + spec + "`");
+    }
     std::vector<lib_spec> libs;
     virtual bool supports_libs() const { return false; }
     virtual void build (char *sake, std::filesystem::path path, std::string output, std::string extra) = 0;
