@@ -4,6 +4,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <optional>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -457,38 +460,149 @@ define weak float @__extendhfsf2(half %0) {
 
 )IR";
 
-// A microcontroller of `llvm@<chip>`: no OS (os `no_os`). Its board support (boot, the UART of
+// A bare-metal core of `llvm@<core>`: `<arch>[+<ext>...]`, as `armv7em+fp` or `riscv32imc`. It is
+// all that the code needs (triple, llc's flags, the runtime's multilib), and it is the same for every
+// vendor: an NXP, a TI or an ST Cortex-M4F are `armv7em+fp`. No os (`no_os`); int, uint and ptr
+// have 4 bytes. The board (memories, boot, UART) is a chip's (`chip_t`), never the core's.
+//   ARM:    armv6m (M0/M0+/M1), armv7m (M3), armv7em (M4/M7, DSP), armv8m.base (M23),
+//           armv8m.main (M33/M35P/M52/M55...); +fp: single precision FPU, hard float (FPv4-SP on
+//           v7E-M, FPv5-SP on v8-M Main), +fpdp: double precision too (FPv5-D16: M7, M55...),
+//           +dsp: the DSP extension of v8-M Main (v7E-M always has it).
+//   RISC-V: riscv32 + the letters of the ISA after i (or e): m, a, f, d, c (riscv32imc, riscv32imafc).
+//           With f or d the ABI is ilp32f/ilp32d (floats in registers).
+struct core_t {
+    std::string name;       // as written, e.g. armv7em+fp
+    std::string arch;       // Carla's name (constexpr.lua): armv6m, armv7m, armv7em, armv8m, riscv32, riscv32e
+    std::string triple;
+    std::string llc;        // what llc needs for the core
+    std::string gcc;        // gcc's flags of the core, to find its libgcc among the multilibs
+    bool arm = false;
+
+    // nothing when `spec` isn't a core; an error when it is one with something wrong
+    static std::optional<core_t> parse(const std::string& spec) {
+        std::string base = spec.substr(0, spec.find('+'));
+        std::vector<std::string> exts;
+        for( std::size_t at = spec.find('+'); at != std::string::npos; ) {
+            std::size_t next = spec.find('+', at + 1);
+            exts.push_back(spec.substr(at + 1, next == std::string::npos ? std::string::npos : next - at - 1));
+            at = next;
+        }
+        if( base.rfind("riscv32", 0) == 0 ) return riscv(spec, base.substr(7), exts);
+        static const char* bases[] = { "armv6m", "armv7m", "armv7em", "armv8m.base", "armv8m.main" };
+        if( std::find_if(std::begin(bases), std::end(bases), [&](const char* b) { return base == b; }) == std::end(bases) )
+            return std::nullopt;
+        return arm_core(spec, base, exts);
+    }
+
+    static std::string supported() {
+        return "armv6m, armv7m, armv7em[+fp|+fpdp], armv8m.base, armv8m.main[+dsp][+fp|+fpdp], "
+               "riscv32<letters> (e.g. riscv32imc, riscv32imafc)";
+    }
+
+private:
+    [[noreturn]] static void bad(const std::string& spec, const std::string& why) {
+        throw std::runtime_error("llvm: the core `" + spec + "` " + why + ". Cores: " + supported());
+    }
+
+    static core_t arm_core(const std::string& spec, const std::string& base, const std::vector<std::string>& exts) {
+        bool fp = false, fpdp = false, dsp = false;
+        for( const auto& e : exts ) {
+            if( e == "fp" ) fp = true;
+            else if( e == "fpdp" ) fpdp = true;
+            else if( e == "dsp" ) dsp = true;
+            else bad(spec, "has an unknown extension `+" + e + "`");
+        }
+        const bool v8main = base == "armv8m.main";
+        if( (fp || fpdp) && base != "armv7em" && !v8main ) bad(spec, "has no FPU (only armv7em and armv8m.main have one)");
+        if( fp && fpdp ) bad(spec, "has +fp and +fpdp: +fpdp already has single precision");
+        if( dsp && !v8main ) bad(spec, base == "armv7em" ? "always has the DSP extension: leave +dsp out"
+                                                         : "has no DSP extension (only armv8m.main)");
+
+        core_t c;
+        c.name = spec; c.arm = true;
+        c.arch = base.rfind("armv8m", 0) == 0 ? "armv8m" : base;
+        const bool hard = fp || fpdp;
+        c.triple = "thumb" + std::string(base.substr(3)) + (hard ? "-none-eabihf" : "-none-eabi");
+        // The cpus of LLVM have an FPU (and v8-M's the DSP) by default: what the core hasn't is taken out.
+        std::string cpu, attrs, gcc_cpu, gcc_fpu;
+        if( base == "armv6m" )      { cpu = "cortex-m0plus"; gcc_cpu = "cortex-m0plus"; }
+        if( base == "armv7m" )      { cpu = "cortex-m3";     gcc_cpu = "cortex-m3"; }
+        if( base == "armv8m.base" ) { cpu = "cortex-m23";    gcc_cpu = "cortex-m23"; }
+        if( base == "armv7em" ) {
+            cpu = fpdp ? "cortex-m7" : "cortex-m4";
+            attrs = fp ? "+vfp4d16sp" : fpdp ? "" : "-fpregs";
+            gcc_cpu = cpu; gcc_fpu = fp ? "fpv4-sp-d16" : fpdp ? "fpv5-d16" : "";
+        }
+        if( v8main ) {
+            cpu = "cortex-m33";
+            attrs = std::string(hard ? (fpdp ? "+fp-armv8d16" : "") : "-fpregs") + (dsp ? "" : ",-dsp");
+            if( !attrs.empty() && attrs[0] == ',' ) attrs.erase(0, 1);
+            gcc_cpu = dsp ? "cortex-m33" : "cortex-m33+nodsp";
+            gcc_fpu = fp ? "fpv5-sp-d16" : fpdp ? "fpv5-d16" : "";
+        }
+        c.llc = "-mcpu=" + cpu + (attrs.empty() ? "" : " -mattr=" + attrs) + (hard ? " -float-abi=hard" : "");
+        c.gcc = "-mthumb -mcpu=" + gcc_cpu + (hard ? " -mfloat-abi=hard -mfpu=" + gcc_fpu : " -mfloat-abi=soft");
+        return c;
+    }
+
+    static core_t riscv(const std::string& spec, const std::string& letters, const std::vector<std::string>& exts) {
+        if( !exts.empty() ) bad(spec, "takes its extensions as letters (riscv32imafc), not +");
+        if( letters.empty() || (letters[0] != 'i' && letters[0] != 'e') )
+            bad(spec, "needs its base after riscv32: i (or e), then the extensions");
+        const std::string order = "macfd";   // any order is taken; the canonical one is m a f d c
+        std::string attrs;
+        for( std::size_t k = 1; k < letters.size(); k++ ) {
+            char l = letters[k];
+            if( order.find(l) == std::string::npos ) bad(spec, std::string("has an unknown extension `") + l + "`");
+            if( letters.find(l, k + 1) != std::string::npos ) bad(spec, std::string("has `") + l + "` twice");
+            attrs += std::string(attrs.empty() ? "+" : ",+") + l;
+        }
+        const bool e = letters[0] == 'e', f = letters.find('f') != std::string::npos, d = letters.find('d') != std::string::npos;
+        if( d && !f ) bad(spec, "has d without f");
+        if( e && (f || d) ) bad(spec, "is rv32e, which has no floating point ABI here");
+        if( e ) attrs = "+e" + std::string(attrs.empty() ? "" : "," + attrs);
+
+        core_t c;
+        c.name = spec;
+        c.arch = e ? "riscv32e" : "riscv32";
+        c.triple = "riscv32-unknown-none-elf";
+        const std::string abi = e ? "ilp32e" : d ? "ilp32d" : f ? "ilp32f" : "ilp32";
+        c.llc = (attrs.empty() ? "" : "-mattr=" + attrs + " ") + "-target-abi=" + abi;
+        // gcc's -march wants the canonical order (i/e, m, a, f, d, c)
+        std::string march = "rv32" + std::string(1, letters[0]);
+        for( char l : std::string("mafdc") ) if( letters.find(l, 1) != std::string::npos ) march += l;
+        c.gcc = "-march=" + march + " -mabi=" + abi;
+        return c;
+    }
+};
+
+// A microcontroller of `llvm@<chip>`: a core and its board. The board support (boot, the UART of
 // write(), alloc()) is IR from llvm/boards (boards.hpp, board_ir); the linker script is made by the
 // behaviour from the memories here. `idf`: an ESP-IDF component instead (the IDF boots the chip).
 struct chip_t {
     const char* name;
-    const char* arch;       // Carla's name of the core (constexpr.lua): armv7m, armv7em, riscv32
-    const char* triple;
-    const char* llc;        // what llc needs for the core
+    const char* core;       // core_t's name
     std::uint32_t flash, flash_len, ram, ram_len;
     const char* idf;        // ESP-IDF's target, or nullptr
 };
 
 inline const chip_t* find_chip(const std::string& name) {
     static const chip_t chips[] = {
-        { "stm32f103", "armv7m",  "thumbv7m-none-eabi",    "-mcpu=cortex-m3",
-          0x08000000, 64 << 10,   0x20000000, 20 << 10,  nullptr },
-        { "stm32f205", "armv7m",  "thumbv7m-none-eabi",    "-mcpu=cortex-m3",
-          0x08000000, 128 << 10,  0x20000000, 64 << 10,  nullptr },
-        { "stm32f405", "armv7em", "thumbv7em-none-eabihf", "-mcpu=cortex-m4 -mattr=+vfp4d16sp -float-abi=hard",
-          0x08000000, 1024 << 10, 0x20000000, 128 << 10, nullptr },
-        { "esp32c3",   "riscv32", "riscv32-unknown-none-elf", "-mattr=+m,+c -target-abi=ilp32",
-          0, 0, 0, 0, "esp32c3" },
+        { "stm32f103", "armv7m",     0x08000000, 64 << 10,   0x20000000, 20 << 10,  nullptr },
+        { "stm32f205", "armv7m",     0x08000000, 128 << 10,  0x20000000, 64 << 10,  nullptr },
+        { "stm32f405", "armv7em+fp", 0x08000000, 1024 << 10, 0x20000000, 128 << 10, nullptr },
+        { "esp32c3",   "riscv32imc", 0, 0, 0, 0, "esp32c3" },
     };
     for( const auto& c : chips ) if( name == c.name ) return &c;
     return nullptr;
 }
 
-// The machine LLVM compiles to: `--larch` of Carla, `<arch>-<os>` or a chip. It changes the
+// The machine LLVM compiles to: `--larch` of Carla, `<arch>-<os>`, a core or a chip. It changes the
 // triple, the size of int/uint/ptr (`word`), the syscalls (Linux), how the entry ends, `frem` and,
 // on a chip, the board support; the rest of the IR is the same.
 struct larch_t {
     std::string arch, os;
+    std::optional<core_t> core;     // bare metal (a core, or a chip's): os `no_os`
     const chip_t* chip = nullptr;
 
     static larch_t host() {
@@ -506,11 +620,21 @@ struct larch_t {
 #endif
     }
 
-    // `stm32f405`, `aarch64-linux`, `aarch64` (os of the host) or "" (host)
+    // `stm32f405`, `armv7em+fp` (or `armv7em+fp-none`), `aarch64-linux`, `aarch64` (os of the host)
+    // or "" (host)
     static larch_t parse(const std::string& spec) {
         larch_t h = host();
         if( spec.empty() ) return h;
-        if( const chip_t* c = find_chip(spec) ) return { c->arch, "no_os", c };
+        if( const chip_t* c = find_chip(spec) ) {
+            larch_t l{ "", "no_os", core_t::parse(c->core), c };
+            l.arch = l.core->arch;
+            return l;
+        }
+        std::string bare = spec;
+        for( const char* os : { "-none", "-no_os" } )
+            if( bare.size() > std::strlen(os) && bare.compare(bare.size() - std::strlen(os), std::string::npos, os) == 0 )
+                bare.erase(bare.size() - std::strlen(os));
+        if( auto core = core_t::parse(bare) ) return { core->arch, "no_os", core };
         larch_t l = spec.find('-') == std::string::npos ? larch_t{ spec, h.os } : larch_t{
             spec.substr(0, spec.find('-')), spec.substr(spec.find('-') + 1) };
         if( l.arch == "arm64" ) l.arch = "aarch64";
@@ -523,13 +647,14 @@ struct larch_t {
 
     static std::string supported() {
         return "x86_64-linux, aarch64-linux, riscv64-linux, x86_64-windows, aarch64-windows, "
+               "the bare-metal cores " + core_t::supported() + ", "
                "and the chips stm32f103, stm32f205, stm32f405, esp32c3";
     }
 
-    std::string name() const { return chip ? chip->name : arch + "-" + os; }
+    std::string name() const { return chip ? chip->name : core ? core->name : arch + "-" + os; }
 
     std::string triple() const {
-        if( chip ) return chip->triple;
+        if( core ) return core->triple;
         static const std::unordered_map<std::string, std::string> triples = {
             { "x86_64-linux",    "x86_64-pc-linux-gnu" },
             { "aarch64-linux",   "aarch64-unknown-linux-gnu" },
@@ -542,10 +667,10 @@ struct larch_t {
     }
 
     // bytes of int, uint and ptr
-    std::size_t word() const { return chip ? 4 : 8; }
+    std::size_t word() const { return core ? 4 : 8; }
 
     std::string llc_flags() const {
-        if( chip ) return chip->llc;
+        if( core ) return core->llc;
         if( arch == "riscv64" ) return "-mattr=+m,+a,+f,+d,+c -target-abi=lp64d";
         return "";
     }

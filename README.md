@@ -156,14 +156,35 @@ On Linux, glibc is optional: Carla's programs make their own syscalls and start 
 
 #### Microcontrollers
 
-`--larch` also takes a chip. There, `int`, `uint` and pointers have 32 bits, as on the chip (Morgana's `index_sz`, which every extensor sets to its own word: 8 on x86_64/aarch64, 4 on Xtensa, 2 on AVR).
+`--larch` also takes a bare-metal **core** or a **chip**. On both, `int`, `uint` and pointers have 32 bits (Morgana's `index_sz`, which every extensor sets to its own word: 8 on x86_64/aarch64, 4 on Xtensa, 2 on AVR).
+
+A **core** is `<arch>[+<ext>...]`. It is all the code depends on, and it is the same for every vendor: an NXP, a TI or an ST Cortex-M4F are all `armv7em+fp`, with the same code and the same runtime (libgcc/compiler-rt).
+
+| core | for | extensions |
+| --- | --- | --- |
+| `armv6m` | Cortex-M0, M0+, M1 | |
+| `armv7m` | Cortex-M3 | |
+| `armv7em` | Cortex-M4, M7 (DSP always) | `+fp`: FPv4-SP, hard float; `+fpdp`: FPv5-D16 (M7 with double precision) |
+| `armv8m.base` | Cortex-M23 | |
+| `armv8m.main` | Cortex-M33, M35P, M52, M55... | `+dsp`; `+fp`: FPv5-SP; `+fpdp`: FPv5-D16 |
+| `riscv32` + letters | RV32 cores: `riscv32imc`, `riscv32imac`, `riscv32imafc`... | the letters after `i` (or `e`): `m`, `a`, `f`, `d`, `c`; with `f`/`d` the ABI is `ilp32f`/`ilp32d` |
+
+A core makes a `static-archive` with Carla's code. The rest is the chip's, and it is yours (your vendor's startup, linker script and HAL): call `int __carla_start()` from the reset, and give `void __carla_board_write(const u8*, u32)` (where `write()` goes), `void* __carla_board_alloc(u64)` (zeroed memory, or null) and `void __carla_board_free(void*)`. `memcpy` & co. and the runtime routines (`__aeabi_*`) come from your toolchain (newlib, libgcc).
+
+```sh
+carla build -t llvm --larch:armv7em+fp --output-format static-archive
+arm-none-eabi-gcc -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard startup.c \
+    target/llvm-armv7em+fp/static-archive/archive.a -T your_chip.ld -nostartfiles -o firmware.elf
+```
+
+A **chip** is a core and its board (memories, boot, UART), and makes a whole firmware:
 
 | larch | core | what Samar makes |
 | --- | --- | --- |
-| `stm32f103` | Cortex-M3 (64 KiB flash, 20 KiB RAM) | `firmware.elf`, `.bin`, `.hex` |
-| `stm32f205` | Cortex-M3 (128 KiB, 64 KiB) | `firmware.elf`, `.bin`, `.hex` |
-| `stm32f405` | Cortex-M4F, hard float (1 MiB, 128 KiB) | `firmware.elf`, `.bin`, `.hex` |
-| `esp32c3` | RISC-V rv32imc | `flash.bin` (bootloader, partitions and app, for 0x0), with ESP-IDF |
+| `stm32f103` | `armv7m` (64 KiB flash, 20 KiB RAM) | `firmware.elf`, `.bin`, `.hex` |
+| `stm32f205` | `armv7m` (128 KiB, 64 KiB) | `firmware.elf`, `.bin`, `.hex` |
+| `stm32f405` | `armv7em+fp` (1 MiB, 128 KiB) | `firmware.elf`, `.bin`, `.hex` |
+| `esp32c3` | `riscv32imc` | `flash.bin` (bootloader, partitions and app, for 0x0), with ESP-IDF |
 
 ```sh
 carla build -t llvm --larch:stm32f405
@@ -178,7 +199,7 @@ The board support is C in `llvm/boards`, turned into IR by `llvm/boards/gen.sh` 
 - **STM32**: the vector table, the reset (copies `.data`, zeroes `.bss`, turns the FPU on) and USART1 (PA9, 115200 baud at the reset clock), where `write()` goes. `alloc()` takes from the RAM after `.bss`, leaving 1 KiB for the stack; `dump()` frees nothing. The exit code of `main` is kept in `__carla_exit_code` and the core sleeps. The linker script is made from the chip's memories (`board.ld`).
 - **ESP32-C3**: an ESP-IDF project (`carla-idf`) whose main component is the program (`libcarla.a`, with `app_main`): `write()` goes to the console of the ROM, `alloc()`/`dump()` are the IDF's `malloc`/`free`.
 
-The Cortex-M cores need a runtime for floats and 64-bit division (`__aeabi_dadd`, `__aeabi_uldivmod`...): the libgcc of `arm-none-eabi-gcc`, clang's compiler-rt, or the library named by `MORGANA_RTLIB`.
+The firmware of a Cortex-M chip needs a runtime for floats and 64-bit division (`__aeabi_dadd`, `__aeabi_uldivmod`...): the libgcc of `arm-none-eabi-gcc`, clang's compiler-rt, or the library named by `MORGANA_RTLIB`.
 
 The original ESP32 (Xtensa) has no LLVM in this toolchain: it is the native `xtensa_lx7` extensor, with ESP-IDF (`artifacts: [ "xtensa_lx7" ]`); there, Carla's `write()` and `alloc()` go to the IDF too.
 
