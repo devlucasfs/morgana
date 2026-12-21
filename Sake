@@ -34,6 +34,51 @@ rule mingw {
    }
 }
 
+// Missing GNU binutils for AArch64 Linux (cross-compiling from x86_64).
+rule aarch64_gnu {
+   when $os -eq "x86_64-linux" {
+       die "{@} is not installed. It is part of the GNU binutils for AArch64, used to build for ARM64 Linux.\n"
+           "Try installing it with:\n\~> e.g. sudo pacman -S aarch64-linux-gnu-binutils"
+   }
+}
+
+// Missing llvm-mingw tool (Windows on ARM: MinGW-w64 only has it with LLVM).
+rule llvm_mingw {
+   die "{@} is not installed, or is out of your PATH. It is part of llvm-mingw, used to build for Windows on ARM64.\n"
+       "Download it from https://github.com/mstorsjo/llvm-mingw/releases and put its bin/ in your PATH."
+}
+
+// Missing LLVM tool (opt, llc, llvm-ar: their package is `llvm`, not their own name).
+rule llvm_tools {
+   when $os -eq "x86_64-linux" {
+       die "{@} is not installed. It is part of LLVM, used by the `llvm` target.\n"
+           "Try installing it with:\n\~> e.g. sudo pacman -S llvm"
+   }
+   die "{@} is not installed, or is out of your PATH. It is part of LLVM, used by the `llvm` target."
+}
+
+// Missing LLVM linker (links for a --larch that isn't this machine: GNU ld only knows its own).
+rule lld {
+   when $os -eq "x86_64-linux" {
+       die "{@} is not installed. It is LLVM's linker, used by the `llvm` target to link for another --larch.\n"
+           "Try installing it with:\n\~> e.g. sudo pacman -S lld"
+   }
+   die "{@} is not installed, or is out of your PATH. It is LLVM's linker (lld)."
+}
+
+// Missing ESP-IDF (idf.py): it builds the firmware of the ESP chips.
+rule esp_idf {
+   die "{@} is not installed, or is out of your PATH. It is part of ESP-IDF, which builds the firmware of {larch}.\n"
+       "Install ESP-IDF (https://docs.espressif.com/projects/esp-idf) and run its export.sh "
+       "(e.g. . ~/esp/esp-idf/export.sh) before building."
+}
+
+// Missing Android NDK tool.
+rule android_ndk {
+   die "{@} is not installed, or is out of your PATH. It is part of the Android NDK, used to build for Android.\n"
+       "Install the NDK (r23 or newer) and put <ndk>/toolchains/llvm/prebuilt/<host>/bin in your PATH."
+}
+
 // ─────────────────────────────────────────────────────────────
 // AVR ATmega328P (e.g. Arduino Uno)
 // ─────────────────────────────────────────────────────────────
@@ -105,8 +150,9 @@ xtensa_lx7::esp32 {
            // 1. Create the `carla-idf` project in {target}, if it doesn't exist yet.
            // 2. Copy the generated assembly to src/main.S.
            // 3. Write the CMakeLists.txt files that register it as a component.
-           // 4. Set the target to esp32 and run the ESP-IDF build.
-           `cd {target} &&([ -d carla-idf ] || idf.py create-project carla-idf) && cd carla-idf && mkdir -p src main && cp {file} src/main.S && echo 'idf_component_register(SRCS ../src/main.S INCLUDE_DIRS .)' > main/CMakeLists.txt && echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt  && echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt && echo 'project(carla-idf)' >> CMakeLists.txt  && idf.py set-target esp32 && idf.py build`
+           // 4. Set the target to esp32 (once) and run the ESP-IDF build; their output goes to
+           //    set-target.log and build.log, and only the end of a failed build to stderr.
+           `cd {target} &&([ -d carla-idf ] || idf.py create-project carla-idf) && cd carla-idf && mkdir -p src main && cp {file} src/main.S && echo 'idf_component_register(SRCS ../src/main.S INCLUDE_DIRS .)' > main/CMakeLists.txt && echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt  && echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt && echo 'project(carla-idf)' >> CMakeLists.txt && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig) && (grep -qs 'CONFIG_IDF_TARGET="esp32"' sdkconfig || idf.py set-target esp32 > set-target.log 2>&1 || cat set-target.log >&2) && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
        }
    }
 
@@ -229,27 +275,35 @@ x86_64::windows {
 }
 
 // ─────────────────────────────────────────────────────────────
-// LLVM (GNU toolchain, LLVM IR source)
-// Same runners as x86_64::linux, but {asm} holds LLVM IR:
-// it is optimized with `opt` and compiled with `llc`, then linked as usual.
+// AArch64 Linux (GNU toolchain, assembly source)
+// Same runners as x86_64::linux. From x86_64 it is a cross-compilation, and the tools have the
+// name of the target as a prefix; on an ARM64 machine they are the native ones.
 // ─────────────────────────────────────────────────────────────
 
-architecture llvm
+architecture aarch64
 
-llvm::gnu {
+aarch64::linux {
    dependencies {
        when $os -eq "x86_64-linux" {
-           opt => package   // IR optimizer
-           llc => package   // IR -> object code
-           ld  => package   // linker
-           ar  => package   // archiver
+           "aarch64-linux-gnu-as" => aarch64_gnu   // assembly source -> ELF object
+           "aarch64-linux-gnu-ld" => aarch64_gnu   // linker
+           "aarch64-linux-gnu-ar" => aarch64_gnu   // archiver
+       }
+       when $os -eq "aarch64-linux" {
+           as => package
+           ld => package
+           ar => package
        }
    }
 
-   // Executable: IR -> optimized -> object -> linked.
+   // Executable. {libs}: see x86_64::linux (the dynamic loader is /lib/ld-linux-aarch64.so.1).
    runner native_bin {
        when $os -eq "x86_64-linux" {
-           `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+           `aarch64-linux-gnu-as {asm} -o {obj}`
+           `aarch64-linux-gnu-ld -O3 {obj} {libs} -o {bin}`
+       }
+       when $os -eq "aarch64-linux" {
+           `as {asm} -o {obj}`
            `ld -O3 {obj} {libs} -o {bin}`
        }
    }
@@ -257,16 +311,292 @@ llvm::gnu {
    // Static library (.a).
    runner static_archive {
        when $os -eq "x86_64-linux" {
-           `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+           `aarch64-linux-gnu-as {asm} -o {obj}`
+           `aarch64-linux-gnu-ar rcs {archive} {obj}`
+       }
+       when $os -eq "aarch64-linux" {
+           `as {asm} -o {obj}`
            `ar rcs {archive} {obj}`
        }
    }
 
-   // Shared library (.so): needs position-independent code (-relocation-model=pic).
+   // Shared library (.so). The code is position independent: no extra flag is needed.
    runner shared_object {
        when $os -eq "x86_64-linux" {
-           `opt -O3 {asm} | llc -O3 -relocation-model=pic -filetype=obj -o {obj}`
+           `aarch64-linux-gnu-as {asm} -o {obj}`
+           `aarch64-linux-gnu-ld -O3 -shared {obj} {libs} -o {shared}`
+       }
+       when $os -eq "aarch64-linux" {
+           `as {asm} -o {obj}`
            `ld -O3 -shared {obj} {libs} -o {shared}`
        }
+   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// AArch64 Windows (llvm-mingw toolchain, assembly source)
+// PE/COFF for Windows on ARM. GNU binutils can't make it: llvm-mingw has the same tools,
+// with the name of the target as a prefix, for Linux and for Windows.
+// ─────────────────────────────────────────────────────────────
+
+aarch64::windows {
+   dependencies {
+       when $os -eq "x86_64-linux" {
+           "aarch64-w64-mingw32-clang" => llvm_mingw   // assembler
+           "aarch64-w64-mingw32-ld"    => llvm_mingw   // linker (lld)
+           "aarch64-w64-mingw32-ar"    => llvm_mingw   // archiver
+       }
+       when $os -eq "x86_64-windows" {
+           "aarch64-w64-mingw32-clang" => llvm_mingw
+           "aarch64-w64-mingw32-ld"    => llvm_mingw
+           "aarch64-w64-mingw32-ar"    => llvm_mingw
+       }
+   }
+
+   // Executable (.exe). {libs} always ends with the system libraries (msvcrt, kernel32).
+   runner native_bin {
+       when $os -eq "x86_64-linux" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ld --subsystem console -e _start {obj} {libs} -o {bin}`
+       }
+       when $os -eq "x86_64-windows" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ld --subsystem console -e _start {obj} {libs} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       when $os -eq "x86_64-linux" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ar rcs {archive} {obj}`
+       }
+       when $os -eq "x86_64-windows" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ar rcs {archive} {obj}`
+       }
+   }
+
+   // Shared library (.dll). --entry= (empty): there is no DllMain to call when it is loaded.
+   runner shared_object {
+       when $os -eq "x86_64-linux" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ld -shared --entry= {obj} {libs} -o {shared}`
+       }
+       when $os -eq "x86_64-windows" {
+           `aarch64-w64-mingw32-clang -c {asm} -o {obj}`
+           `aarch64-w64-mingw32-ld -shared --entry= {obj} {libs} -o {shared}`
+       }
+   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// AArch64 Android (NDK toolchain, assembly source)
+// Linked by the clang of the NDK, for Android 5.0 (API 21, the first one with ARM64): it knows
+// where Bionic is, makes the executable PIE and gives it /system/bin/linker64. -nostartfiles:
+// the program has its own _start. 16 KiB pages, as Android 15 devices can have.
+// ─────────────────────────────────────────────────────────────
+
+aarch64::android {
+   dependencies {
+       when $os -eq "x86_64-linux" {
+           "aarch64-linux-android21-clang" => android_ndk   // assembler and linker
+           "llvm-ar"                       => android_ndk   // archiver
+       }
+   }
+
+   // Executable. {libs}: flags of the clang driver.
+   runner native_bin {
+       when $os -eq "x86_64-linux" {
+           `aarch64-linux-android21-clang -c {asm} -o {obj}`
+           `aarch64-linux-android21-clang -nostartfiles -Wl,-e,_start -Wl,-z,max-page-size=16384 {obj} {libs} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       when $os -eq "x86_64-linux" {
+           `aarch64-linux-android21-clang -c {asm} -o {obj}`
+           `llvm-ar rcs {archive} {obj}`
+       }
+   }
+
+   // Shared library (.so).
+   runner shared_object {
+       when $os -eq "x86_64-linux" {
+           `aarch64-linux-android21-clang -c {asm} -o {obj}`
+           `aarch64-linux-android21-clang -shared -nostartfiles -Wl,-z,max-page-size=16384 {obj} {libs} -o {shared}`
+       }
+   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// LLVM (LLVM IR source), for the machine of `--larch:<arch>-<os>` (the host when there is none)
+// {asm} holds LLVM IR: it is optimized with `opt` and compiled with `llc` (the triple is in the IR),
+// then linked. Morgana pushes the larch: {larch} {larch_arch} {triple} {cross} {llc_flags},
+// and on Linux {glibc} {crt_begin} {crt_end} {rtlib} (see llvm/behaviour.hpp).
+// ─────────────────────────────────────────────────────────────
+
+architecture llvm
+
+// Linux: glibc is optional. Carla's programs make their own syscalls and start at __carla_start;
+// when there is a glibc for the larch they are linked with it (crt1 calls main), unless the build
+// asks for none (--nolibc trick: {glibc} is "off").
+llvm::linux {
+   dependencies {
+       opt => llvm_tools   // IR optimizer
+       llc => llvm_tools   // IR -> object code
+       when $cross -eq "no" {
+           ld => package   // linker
+           ar => package   // archiver
+       }
+       when $cross -eq "yes" {
+           "ld.lld"  => lld          // linker for any larch
+           "llvm-ar" => llvm_tools   // archiver for any larch
+       }
+   }
+
+   // Executable: IR -> optimized -> object -> linked.
+   runner native_bin {
+       when $glibc -eq "yes" {
+           log "Hey! {larch} is a Linux target, and there is a glibc for it: linking with it. "
+               "It is optional (Carla needs no libc): use the --nolibc trick to leave it out."
+       }
+       when $glibc -eq "no" {
+           log "Hey! {larch} is a Linux target, but there is no glibc for it ({triple}): linking without a libc. "
+               "It is optional (Carla needs no libc); to link with it, install a glibc for {larch_arch}."
+       }
+
+       `opt -O3 {asm} | llc -O3 {llc_flags} -filetype=obj -o {obj}`
+       when $cross -eq "no" and $glibc -eq "yes" {
+           `ld -O3 {crt_begin} {obj} {libs} {crt_end} {rtlib} -o {bin}`
+       }
+       when $cross -eq "no" and $glibc -ne "yes" {
+           `ld -O3 -static -e __carla_start {obj} {libs} {rtlib} -o {bin}`
+       }
+       when $cross -eq "yes" and $glibc -eq "yes" {
+           `ld.lld -O2 {crt_begin} {obj} {libs} {crt_end} {rtlib} -o {bin}`
+       }
+       when $cross -eq "yes" and $glibc -ne "yes" {
+           `ld.lld -O2 -static -e __carla_start {obj} {libs} {rtlib} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       `opt -O3 {asm} | llc -O3 {llc_flags} -filetype=obj -o {obj}`
+       when $cross -eq "no"  { `ar rcs {archive} {obj}` }
+       when $cross -eq "yes" { `llvm-ar rcs {archive} {obj}` }
+   }
+
+   // Shared library (.so): needs position-independent code (-relocation-model=pic).
+   runner shared_object {
+       `opt -O3 {asm} | llc -O3 {llc_flags} -relocation-model=pic -filetype=obj -o {obj}`
+       when $cross -eq "no"  { `ld -O3 -shared {obj} {libs} {crt_end} {rtlib} -o {shared}` }
+       when $cross -eq "yes" { `ld.lld -O2 -shared {obj} {libs} {crt_end} {rtlib} -o {shared}` }
+   }
+}
+
+// Windows (MinGW-w64; for aarch64, llvm-mingw). The entry returns to Windows, so no libc here:
+// {libs} always ends with msvcrt and kernel32.
+llvm::windows {
+   dependencies {
+       opt => llvm_tools
+       llc => llvm_tools
+       when $os -ne "x86_64-windows" and $larch_arch -eq "x86_64" {
+           "x86_64-w64-mingw32-ld" => mingw
+           "x86_64-w64-mingw32-ar" => mingw
+       }
+       when $os -eq "x86_64-windows" and $larch_arch -eq "x86_64" {
+           ld => mingw
+           ar => mingw
+       }
+       when $larch_arch -eq "aarch64" {
+           "aarch64-w64-mingw32-ld" => llvm_mingw
+           "aarch64-w64-mingw32-ar" => llvm_mingw
+       }
+   }
+
+   // Executable (.exe).
+   runner native_bin {
+       `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+       when $os -ne "x86_64-windows" and $larch_arch -eq "x86_64" {
+           `x86_64-w64-mingw32-ld -O3 --subsystem console -e __carla_start {obj} {libs} -o {bin}`
+       }
+       when $os -eq "x86_64-windows" and $larch_arch -eq "x86_64" {
+           `ld -O3 --subsystem console -e __carla_start {obj} {libs} -o {bin}`
+       }
+       when $larch_arch -eq "aarch64" {
+           `aarch64-w64-mingw32-ld --subsystem console -e __carla_start {obj} {libs} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+       when $os -ne "x86_64-windows" and $larch_arch -eq "x86_64" { `x86_64-w64-mingw32-ar rcs {archive} {obj}` }
+       when $os -eq "x86_64-windows" and $larch_arch -eq "x86_64" { `ar rcs {archive} {obj}` }
+       when $larch_arch -eq "aarch64" { `aarch64-w64-mingw32-ar rcs {archive} {obj}` }
+   }
+
+   // Shared library (.dll). -e 0: there is no DllMain to call when it's loaded.
+   runner shared_object {
+       `opt -O3 {asm} | llc -O3 -filetype=obj -o {obj}`
+       when $os -ne "x86_64-windows" and $larch_arch -eq "x86_64" {
+           `x86_64-w64-mingw32-ld -O3 -shared -e 0 {obj} {libs} -o {shared}`
+       }
+       when $os -eq "x86_64-windows" and $larch_arch -eq "x86_64" {
+           `ld -O3 -shared -e 0 {obj} {libs} -o {shared}`
+       }
+       when $larch_arch -eq "aarch64" {
+           `aarch64-w64-mingw32-ld -shared -e 0 {obj} {libs} -o {shared}`
+       }
+   }
+}
+
+// Microcontrollers (`--larch:<chip>`), bare metal: the board support is in the IR (llvm/boards),
+// the linker script ({ld_script}) is made by Morgana from the chip's memories. Gives the ELF, the
+// raw image to write at the start of the flash ({bin}) and an Intel HEX ({hex}).
+llvm::no_os {
+   dependencies {
+       opt            => llvm_tools
+       llc            => llvm_tools
+       "ld.lld"       => lld
+       "llvm-objcopy" => llvm_tools
+   }
+
+   runner native_bin {
+       when $rtlib -eq "" {
+           log "There is no libgcc for {larch}'s core: a program with floats or 64-bit division won't link. "
+               "Install the GNU Arm toolchain (e.g. sudo pacman -S arm-none-eabi-gcc arm-none-eabi-newlib), "
+               "or point MORGANA_RTLIB to a runtime library of the core."
+       }
+       `opt -O3 {asm} | llc -O3 {llc_flags} -function-sections -data-sections -filetype=obj -o {obj}`
+       `ld.lld --gc-sections -T {ld_script} {obj} {rtlib} -o {elf}`
+       `llvm-objcopy -O binary {elf} {bin}`
+       `llvm-objcopy -O ihex {elf} {hex}`
+   }
+}
+
+// ESP chips (`--larch:esp32c3`): an ESP-IDF project ({idf}) whose main component is the program
+// (libcarla.a, with app_main); the IDF boots the chip. {bin} is the whole flash (bootloader,
+// partition table and app), to write at 0x0 or to give to QEMU.
+llvm::esp_idf {
+   dependencies {
+       opt         => llvm_tools
+       llc         => llvm_tools
+       "llvm-ar"   => llvm_tools
+       "idf.py"    => esp_idf
+       "esptool.py" => esp_idf
+   }
+
+   runner native_bin {
+       `opt -O3 {asm} | llc -O3 {llc_flags} -filetype=obj -o {obj}`
+       `rm -f {lib} && llvm-ar rcs {lib} {obj}`
+       // app_main's stack: 16 KiB (the IDF's 3.5 KiB is too little for printf's frames)
+       `cd {idf} && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig)`
+       `cd {idf} && (grep -qs 'CONFIG_IDF_TARGET="{idf_target}"' sdkconfig || idf.py set-target {idf_target} > set-target.log 2>&1 || cat set-target.log >&2)`
+       `cd {idf} && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
+       `cd {idf}/build && esptool.py --chip {idf_target} merge_bin -o {bin} @flash_args > /dev/null`
    }
 }

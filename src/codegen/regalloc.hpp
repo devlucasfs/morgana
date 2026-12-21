@@ -13,7 +13,9 @@
 #include "src/recognize/parser.hpp"
 
 /*
- * What the x86_64 backend knows about a function before it generates it.
+ * What a backend knows about a function before it generates it: which values live in which
+ * register. Made for x86_64; aarch64 uses it too, with `Features` turning off what only x86 has
+ * (memory operands, lea, test, an accumulator).
  *
  * The codegen gives a SLOT to every parameter and to every instruction that produces a value;
  * names are only views of a slot (`load` and `move` make a new name for the same one). This pass
@@ -28,7 +30,7 @@
  *
  * Anything it doesn't handle (code that names physical registers) is left in memory.
  */
-namespace x86_regalloc {
+namespace regalloc {
 
 using Range = std::pair<std::size_t, std::size_t>;   // [first, last], in points
 
@@ -52,6 +54,18 @@ struct Pools {
     std::vector<int> saved;       // the function has to restore them
     std::vector<int> args;        // where call arguments go (only used as a hint)
     std::vector<int> floats;      // vector registers: lost in a call, and not where arguments go
+    std::vector<int> saved_floats = {};     // vector registers the function has to restore
+};
+
+// What the backend's instructions can do. The defaults are x86_64's.
+struct Features {
+    bool x86_folds       = true;    // addresses, masks, memory operands, lea, values passed in rax
+    bool float_registers = true;    // floats can live in registers (`floats` / `saved_floats`)
+    bool half_in_gpr     = true;    // a f16 is moved around like an integer of two bytes
+    // only the addresses of aarch64 (no x86 folds): [base, #disp] or [base, index, lsl #log2(size)]
+    bool a64_addresses   = false;
+    // the biggest scalar a register holds (4 on xtensa, whose 64-bit values are pairs)
+    std::size_t max_size = 8;
 };
 
 // base + index * scale + disp, read by the instruction that uses the memory
@@ -70,6 +84,7 @@ struct Plan {
     std::unordered_map<std::size_t, std::size_t> memory;    // binary -> the `deref` of its second operand
     std::unordered_map<std::size_t, std::pair<int, int>> triple;    // `a * 3 + c`: slot of a, and 3 - 1
     std::vector<int>  used_saved;                   // callee-saved registers in use
+    std::vector<int>  used_saved_floats;            // the same, of `saved_floats`
 
     const Slot* at(int id) const { return id < 0 ? nullptr : &slots[id]; }
 };
@@ -112,6 +127,8 @@ class Pass {
         return s;
     }
 
+    Features features;
+
     template<class Size, class Signed>
     int new_slot(const Ty& t, Size size_of, Signed is_signed) {
         Slot s;
@@ -119,7 +136,9 @@ class Pass {
         s.sgn  = is_signed(t.kind);
         s.flt  = is_float(t) && s.size >= 4;
         s.candidate = ! by_ref(t) && ! is_vec(t) && ! is_void(t)
-                   && (s.size == 1 || s.size == 2 || s.size == 4 || s.size == 8);
+                   && (s.size == 1 || s.size == 2 || s.size == 4 || s.size == 8) && s.size <= features.max_size
+                   && (features.float_registers || ! is_float(t))
+                   && (features.half_in_gpr || ! is_float(t) || s.size >= 4);
         plan.slots.push_back(std::move(s));
         return static_cast<int>(plan.slots.size()) - 1;
     }
@@ -145,8 +164,16 @@ public:
     Pass(const std::vector<Instruction>& ins, std::size_t first, std::size_t last, const Pools& pools)
         : ins(ins), first(first), last(last), pools(pools) {}
 
+    // `calls`: instructions that the backend makes with a call of its own (a routine), which
+    // loses the registers a call loses
     template<class Size, class Signed>
     Plan run(Size size_of, Signed is_signed) {
+        return run(size_of, is_signed, Features{}, [](const Instruction&) { return false; });
+    }
+
+    template<class Size, class Signed, class Calls>
+    Plan run(Size size_of, Signed is_signed, const Features& f, Calls calls) {
+        features = f;
         const std::size_t n = last - first + 1;
         use.resize(n); def.resize(n); is_call.resize(n);
         plan.of_ins.assign(n, -1);
@@ -247,6 +274,7 @@ public:
             else if( auto* o = std::get_if<loc_get_op>(&it) ) { physical = true; result(o->dst, o->type); }
             else if( std::holds_alternative<loc_store_op>(it) || std::holds_alternative<loc_set_op>(it) )
                 physical = true;
+            if( calls(it) ) is_call[i] = true;
         }
 
         for( std::size_t i = 0; i < n; i++ ) {
@@ -261,10 +289,15 @@ public:
             return std::move(plan);
         }
 
-        fold_addresses(n, size_of);
-        fold_masks(n);
-        fold_loads(n, size_of);
-        fold_triples(n, size_of);
+        made_at.assign(plan.slots.size(), 0);
+        for( std::size_t i = 1; i < n; i++ ) if( plan.of_ins[i] >= 0 ) made_at[plan.of_ins[i]] = i;
+        if( features.a64_addresses && ! features.x86_folds ) fold_addresses(n, size_of);
+        if( features.x86_folds ) {
+            fold_addresses(n, size_of);
+            fold_masks(n);
+            fold_loads(n, size_of);
+            fold_triples(n, size_of);
+        }
         merge_stores(n);
         weigh(n);
         find_ranges(n);
@@ -348,16 +381,15 @@ private:
 
     template<class Size>
     void fold_addresses(std::size_t n, Size size_of) {
-        made_at.assign(plan.slots.size(), 0);
-        for( std::size_t i = 1; i < n; i++ ) if( plan.of_ins[i] >= 0 ) made_at[plan.of_ins[i]] = i;
-
         auto wide = [&](const binary_op* b) { return b && size_of(b->operand) == 8 && size_of(b->result) == 8; };
 
         for( std::size_t i = 1; i < n; i++ ) {
             const std::string* ptr = nullptr;
-            if( auto* o = std::get_if<deref_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) ptr = &o->src;
-            if( auto* o = std::get_if<storep_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) ptr = &o->ptr;
+            long access = 0;
+            if( auto* o = std::get_if<deref_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) { ptr = &o->src; access = static_cast<long>(size_of(o->type)); }
+            if( auto* o = std::get_if<storep_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) { ptr = &o->ptr; access = static_cast<long>(size_of(o->type)); }
             if(! ptr ) continue;
+            const bool a64 = features.a64_addresses && ! features.x86_folds;
 
             const int p = slot_of(Operand{ *ptr, false });
             std::size_t at = 0, at2 = 0;
@@ -378,14 +410,15 @@ private:
                 for( auto [x, other] : { std::pair{ b, a }, std::pair{ a, b } } ) {
                     auto* mul = source_of(x, at, at2);
                     if(! wide(mul) || mul->op != "mul" || ! small_literal(mul->b, v) || (v != 1 && v != 2 && v != 4 && v != 8) ) continue;
+                    if( a64 && v != 1 && v != access ) continue;          // the index is shifted by the size
                     if(! same_value(op_a[at2], at2, i) ) continue;
                     address = { other, op_a[at2], static_cast<int>(v), 0 };
                     break;
                 }
             }
 
-            // a[i - 1], a[i + 1]: the constant goes into the address
-            for( int part = 0; part < 2; part++ ) {
+            // a[i - 1], a[i + 1]: the constant goes into the address (aarch64: only without an index)
+            for( int part = 0; part < 2 && ! (a64 && address.index >= 0); part++ ) {
                 int& slot = part ? address.index : address.base;
                 const long scale = part ? address.scale : 1;
                 for( int depth = 0; depth < 4; depth++ ) {
@@ -648,7 +681,7 @@ private:
     }
 
     void assign(std::size_t n) {
-        pass_in_rax(n);
+        if( features.x86_folds ) pass_in_rax(n);
         find_wishes(n);
 
         // an argument that ends in a call would rather be where the call wants it
@@ -677,7 +710,7 @@ private:
         });
 
         std::unordered_map<int, std::vector<int>> taken;       // register -> slots
-        std::unordered_set<int> saved_used;
+        std::unordered_set<int> saved_used, saved_floats_used;
         auto fits = [&](int s, int r) {
             for( int o : taken[r] ) if( overlap(plan.slots[s].live, plan.slots[o].live) ) return false;
             return true;
@@ -695,10 +728,13 @@ private:
                 std::vector<int> options;
                 for( int other : wish[s] ) if( plan.slots[other].flt && plan.slots[other].reg >= 0 ) options.push_back(plan.slots[other].reg);
                 options.insert(options.end(), pools.floats.begin(), pools.floats.end());
+                options.insert(options.end(), pools.saved_floats.begin(), pools.saved_floats.end());
                 for( int r : options ) {
-                    if( crosses || ! fits(s, r) ) continue;
+                    const bool saved = std::count(pools.saved_floats.begin(), pools.saved_floats.end(), r);
+                    if( (! saved && crosses) || ! fits(s, r) ) continue;
                     slot.reg = r;
                     taken[r].push_back(s);
+                    if( saved ) saved_floats_used.insert(r);
                     break;
                 }
                 continue;
@@ -726,7 +762,8 @@ private:
         }
 
         for( int r : pools.saved ) if( saved_used.count(r) ) plan.used_saved.push_back(r);
+        for( int r : pools.saved_floats ) if( saved_floats_used.count(r) ) plan.used_saved_floats.push_back(r);
     }
 };
 
-}  // namespace x86_regalloc
+}  // namespace regalloc

@@ -1,6 +1,9 @@
 #define EXTENSORS(E) \
 E("x86_64-linux", x86_64_linux, x86_64_linux_behaviour, "_start")       \
 E("x86_64-windows", x86_64_windows, x86_64_windows_behaviour, "_start") \
+E("aarch64-linux", aarch64_linux, aarch64_linux_behaviour, "_start")    \
+E("aarch64-windows", aarch64_windows, aarch64_windows_behaviour, "_start") \
+E("aarch64-android", aarch64_android, aarch64_android_behaviour, "_start") \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
 E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
-E("llvm-gnu", llvm_gnu, llvm_gnu_behaviour, "__carla_unreachable")
+E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start")

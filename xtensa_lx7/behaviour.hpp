@@ -5,12 +5,14 @@
 #include "samar.hpp"
 
 class xtensa_lx7_behaviour : public behaviour_interface_methods {
-    using behaviour_interface_methods::behaviour_interface_methods;
+public:
+    xtensa_lx7_behaviour() { index_sz = 4; }   // Xtensa: 32-bit int and pointers, as in its asmgen (size_of)
 
     void build(char *sake, std::filesystem::path path, std::string output, std::string extra="esp32") override {
         auto path_file = path / "asm.s";
         auto file = path_file.string();
 
+        if( extra.empty() ) extra = "esp32";   // no board in target.eva
         SamarState *samar = __samar_load(sake);
         auto identifier = ("xtensa_lx7::" + extra + "::" + runner(output));
 

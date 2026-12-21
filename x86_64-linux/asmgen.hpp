@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "src/codegen/interface.hpp"
-#include "x86_64-linux/optimize.hpp"
-#include "x86_64-linux/regalloc.hpp"
+#include "src/codegen/passes.hpp"
+#include "src/codegen/regalloc.hpp"
 #include "x86_64-linux/wide.hpp"
 
 /*
@@ -99,7 +99,7 @@ protected:
 
     struct Abi {
         std::vector<R>      args;           // registers of the first arguments
-        x86_regalloc::Pools pools;
+        regalloc::Pools pools;
         std::size_t         home;           // bytes the caller reserves for the callee below the stack arguments
         R                   early;          // scratch of early_return: not one of the first three arguments
         int                 vsum_temps;     // how many of xmm4.. can be lost
@@ -125,7 +125,7 @@ protected:
 
     const Ins*          prog = nullptr;
     std::size_t         pc = 0, fn_first = 0;
-    x86_regalloc::Plan  plan;         // of the current function
+    regalloc::Plan  plan;         // of the current function
     std::vector<Entry>  by_slot;      // storage of every slot of the plan
     std::vector<long>   saved_at;     // where the callee-saved registers were saved
 
@@ -1278,24 +1278,6 @@ public:
     using codegen_interface_methods::codegen_interface_methods;
 
     void program(Ins& ins) override {
-        using namespace x86_optimize;
-
-        auto each = [&](auto change) {              // every function, prologue to epilogue
-            Code out, body;
-            bool open = false;
-            for( auto& it : ins.set ) {
-                open |= std::holds_alternative<struct prologue>(it);
-                const bool end = open && std::holds_alternative<struct epilogue>(it);
-                (open ? body : out).push_back(std::move(it));
-                if(! end ) continue;
-                for( auto& r : change(std::move(body)) ) out.push_back(std::move(r));
-                body = {};
-                open = false;
-            }
-            for( auto& it : body ) out.push_back(std::move(it));
-            ins.set = std::move(out);
-        };
-
         // `a > b` is `b < a`: a chain of `sbb` only answers `<` and `>=`
         for( auto& it : ins.set ) {
             auto* b = std::get_if<struct binary_op>(&it);
@@ -1306,11 +1288,8 @@ public:
             std::swap(b->a, b->b);
         }
 
-        each([](Code c) { unique_names(c); return c; });
-        ins.set = inline_calls(std::move(ins.set), entrypoint);
-        each([&](Code c) {
-            return optimize_function(std::move(c), entrypoint, [](const Ty& t) { return size_of(t); });
-        });
+        ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
+                                    ir_passes::Options{ .vector_sums = true, .selects = true });
         prog = &ins;
     }
 
@@ -1330,12 +1309,12 @@ public:
         if( cmp.a.literal || ! cmp.b.literal ) return;
         for( const auto& p : pro.params ) if( size_of(p) != 8 ) return;
 
-        x86_optimize::Code body;
+        ir_passes::Code body;
         for( std::size_t i = fn_first; ; i++ ) {
             body.push_back(prog->set[i]);
             if( std::holds_alternative<struct epilogue>(prog->set[i]) ) break;
         }
-        x86_optimize::Shape s(body, false);
+        ir_passes::Shape s(body, false);
         const std::string p = s.root(cmp.a.text);
         std::size_t at = 0;
         while( at < params.size() && params[at].name != p ) at++;
@@ -1449,7 +1428,7 @@ public:
         while( ! std::holds_alternative<struct epilogue>(prog->set[last]) ) last++;
 
         fn_first = pc;
-        plan = x86_regalloc::Pass(prog->set, pc, last, abi().pools).run(
+        plan = regalloc::Pass(prog->set, pc, last, abi().pools).run(
             [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); });
         by_slot.assign(plan.slots.size(), {});
         saved_at.clear();

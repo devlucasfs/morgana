@@ -71,6 +71,13 @@ inline Ins optimize(Ins ins, const opt_options& opt = {}) {
             if( p->function ) add_ref(open, p->target);
             continue;
         }
+
+        // `g = move f`: g is another name for f, and a call or ptr_to of g only names g.
+        // A source that isn't a function marks nothing.
+        if( const auto* m = std::get_if<move_op>(&it) ) {
+            add_ref(open, m->src);
+            continue;
+        }
     }
 
     std::vector<std::size_t> work;

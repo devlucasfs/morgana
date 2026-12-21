@@ -31,10 +31,19 @@
  *   sink_returns      the blocks that return don't stay in the way
  *
  * `load` and `move` don't copy: they make another name for the same slot. `root` follows them.
+ *
+ * Nothing here depends on the target: `size_of` comes from the backend, and `Options` turns off
+ * what makes an instruction the backend doesn't have (`vsum`, `select`). Every backend calls
+ * `optimize_program` from its `program()`.
  */
-namespace x86_optimize {
+namespace ir_passes {
 
 using Code = std::vector<Instruction>;
+
+struct Options {
+    bool vector_sums = false;   // sum_vectors: the backend has `vsum_op`
+    bool selects     = true;    // select_values: the backend has `select_op`
+};
 
 // Calls `use` on every name an instruction reads (or stores to) and then `def` on those it makes.
 template<class Def, class Use>
@@ -1504,7 +1513,7 @@ inline Code turn_loops(Code in) {
 }
 
 template<class Size>
-Code optimize_function(Code code, const std::string& entrypoint, Size size_of) {
+Code optimize_function(Code code, const std::string& entrypoint, Size size_of, const Options& opt = { true, true }) {
     for( const auto& i : code ) if( physical(i) ) return code;
     auto simplify = [&] {
         for( int round = 0; round < 12; round++ ) {
@@ -1516,7 +1525,7 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of) {
     };
     code = tail_recursion(std::move(code), entrypoint);
     simplify();
-    code = sum_vectors(std::move(code), size_of);
+    if( opt.vector_sums ) code = sum_vectors(std::move(code), size_of);
     code = share_values(std::move(code));
     simplify();
     code = hoist_products(std::move(code));
@@ -1524,8 +1533,10 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of) {
     code = split_addresses(std::move(code), size_of);
     code = share_values(std::move(code));
     remove_dead(code);
-    code = select_values(std::move(code));
-    remove_dead(code);
+    if( opt.selects ) {
+        code = select_values(std::move(code));
+        remove_dead(code);
+    }
     code = rotate_loops(std::move(code));
     remove_dead(code);
     code = turn_loops(std::move(code));
@@ -1535,4 +1546,30 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of) {
     return code;
 }
 
-}  // namespace x86_optimize
+// Calls `change` on every function, prologue to epilogue, and puts back what it returns.
+template<class F>
+void each_function(Ins& ins, F change) {
+    Code out, body;
+    bool open = false;
+    for( auto& it : ins.set ) {
+        open |= std::holds_alternative<prologue>(it);
+        const bool end = open && std::holds_alternative<epilogue>(it);
+        (open ? body : out).push_back(std::move(it));
+        if(! end ) continue;
+        for( auto& r : change(std::move(body)) ) out.push_back(std::move(r));
+        body = {};
+        open = false;
+    }
+    for( auto& it : body ) out.push_back(std::move(it));
+    ins.set = std::move(out);
+}
+
+// The whole program: names, inlining, then every function on its own.
+template<class Size>
+void optimize_program(Ins& ins, const std::string& entrypoint, Size size_of, const Options& opt) {
+    each_function(ins, [](Code c) { unique_names(c); return c; });
+    ins.set = inline_calls(std::move(ins.set), entrypoint);
+    each_function(ins, [&](Code c) { return optimize_function(std::move(c), entrypoint, size_of, opt); });
+}
+
+}  // namespace ir_passes

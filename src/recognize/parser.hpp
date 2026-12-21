@@ -106,6 +106,14 @@ inline bool is_64bit_integer(morgana_type k) {
         || k == morgana_type::mint || k == morgana_type::uint;
 }
 
+// Bytes of the pointers of the extensor being built (its behaviour's index_sz): set before parsing.
+inline std::size_t ir_word = 8;
+
+// What a pointer is cast to and from: a 64-bit integer (holds any pointer) or one of the pointer's size
+inline bool is_pointer_integer(morgana_type k) {
+    return is_64bit_integer(k) || (is_integer(k) && fixed_size(k).value_or(0) == ir_word);
+}
+
 inline bool same_type(const Ty& a, const Ty& b);
 
 inline bool same_tuple(const morgana_tuple& a, const morgana_tuple& b) {
@@ -1108,9 +1116,10 @@ inline void assign_cast(Ctx& c, const std::string& dst) {
 
     if( is_ptr(s.type) != is_ptr(type) ) {
         const Ty& other = is_ptr(type) ? s.type : type;
-        if(! is_64bit_integer(other.kind) )
+        if(! is_pointer_integer(other.kind) )
             fail(c, type_tk,
-                "A pointer can only be cast to or from a 64-bit integer, not " + type_name(other));
+                "A pointer can only be cast to or from a 64-bit integer or one of the pointer's size ("
+                + std::to_string(ir_word * 8) + " bits), not " + type_name(other));
     }
 
     c.emit(cast_op{ dst, type, s.type, source.lex });
