@@ -88,6 +88,12 @@ rule android_ndk {
        "Install the NDK (r23 or newer) and put <ndk>/toolchains/llvm/prebuilt/<host>/bin in your PATH."
 }
 
+// Missing LLVM tool on Android itself (Termux: `clang` brings the assembler and the linker).
+rule termux {
+   die "{@} is not installed. It is used to build on Android itself (Termux).\n"
+       "Try installing it with:\n\~> pkg install clang llvm"
+}
+
 // ─────────────────────────────────────────────────────────────
 // AVR ATmega328P (e.g. Arduino Uno)
 // ─────────────────────────────────────────────────────────────
@@ -457,6 +463,7 @@ aarch64::windows {
 // Linked by the clang of the NDK, for Android 5.0 (API 21, the first one with ARM64): it knows
 // where Bionic is, makes the executable PIE and gives it /system/bin/linker64. -nostartfiles:
 // the program has its own _start. 16 KiB pages, as Android 15 devices can have.
+// On Android itself (Termux) the clang is the one of the system, which already targets the device.
 // ─────────────────────────────────────────────────────────────
 
 aarch64::android {
@@ -464,6 +471,10 @@ aarch64::android {
        when $os -eq "x86_64-linux" {
            "aarch64-linux-android21-clang" => android_ndk   // assembler and linker
            "llvm-ar"                       => android_ndk   // archiver
+       }
+       when $os -eq "aarch64-android" {
+           clang     => termux   // assembler and linker
+           "llvm-ar" => termux   // archiver
        }
    }
 
@@ -473,12 +484,20 @@ aarch64::android {
            `aarch64-linux-android21-clang -c {asm} -o {obj}`
            `aarch64-linux-android21-clang -nostartfiles -Wl,-e,_start -Wl,-z,max-page-size=16384 {obj} {libs} -o {bin}`
        }
+       when $os -eq "aarch64-android" {
+           `clang -c {asm} -o {obj}`
+           `clang -nostartfiles -Wl,-e,_start -Wl,-z,max-page-size=16384 {obj} {libs} -o {bin}`
+       }
    }
 
    // Static library (.a).
    runner static_archive {
        when $os -eq "x86_64-linux" {
            `aarch64-linux-android21-clang -c {asm} -o {obj}`
+           `llvm-ar rcs {archive} {obj}`
+       }
+       when $os -eq "aarch64-android" {
+           `clang -c {asm} -o {obj}`
            `llvm-ar rcs {archive} {obj}`
        }
    }
@@ -488,6 +507,10 @@ aarch64::android {
        when $os -eq "x86_64-linux" {
            `aarch64-linux-android21-clang -c {asm} -o {obj}`
            `aarch64-linux-android21-clang -shared -nostartfiles -Wl,-z,max-page-size=16384 {obj} {libs} -o {shared}`
+       }
+       when $os -eq "aarch64-android" {
+           `clang -c {asm} -o {obj}`
+           `clang -shared -nostartfiles -Wl,-z,max-page-size=16384 {obj} {libs} -o {shared}`
        }
    }
 }
