@@ -77,8 +77,8 @@
  *
  * Division by zero gives 0 (AArch64 doesn't trap on it), not a signal like on x86_64.
  *
- * What depends on the system is in the virtual methods: aarch64-windows and aarch64-android
- * are this class with those replaced.
+ * What depends on the system is in the virtual methods: aarch64-windows, aarch64-android and
+ * aarch64-darwin are this class with those replaced.
  */
 class aarch64_linux : public codegen_interface_methods {
 protected:
@@ -517,12 +517,21 @@ protected:
         return ".LS" + std::to_string(it->second);
     }
 
-    void label_address(int r, const std::string& label) {
+    // ───────────── what depends on the system ─────────────
+
+    // the name of a function in the object file (Mach-O puts `_` before it)
+    virtual std::string sym(const std::string& name) const { return name; }
+
+    virtual void label_address(int r, const std::string& label) {
         I("adrp", xr(r), label);
         I("add", xr(r), xr(r), ":lo12:" + label);
     }
 
-    // ───────────── what depends on the system ─────────────
+    // the system call itself: the arguments are already in x0..x5, the result comes in x0
+    virtual void system_call(long long number) {
+        load_imm(8, number);
+        I("svc", "#0");
+    }
 
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
@@ -760,7 +769,7 @@ protected:
         if( direct ) {
             const std::string fn = resolve(*direct);
             if( externs.count(fn) ) before_unknown_call(place, types);
-            I("bl", known_calls.count(pc) ? ".LFR" + std::to_string(func) : fn);
+            I("bl", known_calls.count(pc) ? ".LFR" + std::to_string(func) : sym(fn));
         } else {
             before_unknown_call(place, types);
             I("blr", xr(TGT));
@@ -1684,8 +1693,7 @@ public:
             moves.push_back(move_of(static_cast<int>(k), op.args[k]));
         move_all(std::move(moves));
 
-        load_imm(8, parse_lit(op.number));
-        I("svc", "#0");
+        system_call(parse_lit(op.number));
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(0, d);

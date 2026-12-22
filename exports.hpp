@@ -7,6 +7,7 @@ E("x86_64-windows", x86_64_windows, x86_64_windows_behaviour, "_start") \
 E("aarch64-linux", aarch64_linux, aarch64_linux_behaviour, "_start")    \
 E("aarch64-windows", aarch64_windows, aarch64_windows_behaviour, "_start") \
 E("aarch64-android", aarch64_android, aarch64_android_behaviour, "_start") \
+E("aarch64-darwin", aarch64_darwin, aarch64_darwin_behaviour, "_start") \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
 E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
 E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start") 
@@ -2736,8 +2737,8 @@ private:
  *
  * Division by zero gives 0 (AArch64 doesn't trap on it), not a signal like on x86_64.
  *
- * What depends on the system is in the virtual methods: aarch64-windows and aarch64-android
- * are this class with those replaced.
+ * What depends on the system is in the virtual methods: aarch64-windows, aarch64-android and
+ * aarch64-darwin are this class with those replaced.
  */
 class aarch64_linux : public codegen_interface_methods {
 protected:
@@ -3176,12 +3177,21 @@ protected:
         return ".LS" + std::to_string(it->second);
     }
 
-    void label_address(int r, const std::string& label) {
+    // ───────────── what depends on the system ─────────────
+
+    // the name of a function in the object file (Mach-O puts `_` before it)
+    virtual std::string sym(const std::string& name) const { return name; }
+
+    virtual void label_address(int r, const std::string& label) {
         I("adrp", xr(r), label);
         I("add", xr(r), xr(r), ":lo12:" + label);
     }
 
-    // ───────────── what depends on the system ─────────────
+    // the system call itself: the arguments are already in x0..x5, the result comes in x0
+    virtual void system_call(long long number) {
+        load_imm(8, number);
+        I("svc", "#0");
+    }
 
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
@@ -3419,7 +3429,7 @@ protected:
         if( direct ) {
             const std::string fn = resolve(*direct);
             if( externs.count(fn) ) before_unknown_call(place, types);
-            I("bl", known_calls.count(pc) ? ".LFR" + std::to_string(func) : fn);
+            I("bl", known_calls.count(pc) ? ".LFR" + std::to_string(func) : sym(fn));
         } else {
             before_unknown_call(place, types);
             I("blr", xr(TGT));
@@ -4343,8 +4353,7 @@ public:
             moves.push_back(move_of(static_cast<int>(k), op.args[k]));
         move_all(std::move(moves));
 
-        load_imm(8, parse_lit(op.number));
-        I("svc", "#0");
+        system_call(parse_lit(op.number));
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(0, d);
@@ -4974,6 +4983,191 @@ private:
             flags += " -Wl,-rpath," + sh_quote(lib_dir);
             if( !home_lib.empty() )
                 flags += " -Wl,-rpath," + sh_quote(home_lib);
+        }
+        return flags;
+    }
+};  
+
+#include <string>
+
+#include "aarch64-linux/asmgen.hpp"
+
+/*
+ * AArch64 backend for macOS on Apple Silicon (Darwin/XNU): Mach-O objects, for the assembler of
+ * clang (`clang -arch arm64` on a Mac, `clang --target=arm64-apple-macos11` elsewhere).
+ *
+ * The code is the one of aarch64-linux: Apple's convention is AAPCS64 for the calls between Carla's
+ * functions, x18 belongs to the platform (the base class never touches it) and x29 is a frame
+ * pointer. What changes:
+ *
+ *   - a function's symbol has `_` before its name (`_start` is `__start`, the entry of the linker);
+ *   - the relocations are written `sym@PAGE`/`sym@PAGEOFF` (and `@GOTPAGE`/`@GOTPAGEOFF`), and
+ *     Mach-O has no `.type`/`.size`; the strings go to __TEXT,__const after their function;
+ *   - the system calls are XNU's (BSD numbers: write 4, exit 1, mmap 197...): the number in x16 and
+ *     `svc #0x80`. On an error XNU sets the carry and gives the errno in x0; here it becomes -errno,
+ *     as on Linux, so the code that checks a result is the same;
+ *   - `_start` is the entry of LC_MAIN (dyld calls it once libSystem is ready) and ends with exit.
+ *
+ * Not done: Apple passes the variadic arguments of a C function on the stack, and the arguments
+ * on the stack with their own size (not 8 bytes each). The signature of an extern doesn't say if
+ * it is variadic, so an extern like printf gets its variadic arguments in registers, where it
+ * won't look. Carla's own functions (the stdlib included) aren't affected.
+ */
+class aarch64_darwin : public aarch64_linux {
+    std::string cdata;      // strings of the current function
+
+protected:
+    std::string sym(const std::string& name) const override { return "_" + name; }
+
+    void open_symbol(const std::string& name) override {
+        const std::string id = sym(name);
+        emit(".text\n"
+             ".p2align 2\n"
+             ".globl %s\n"
+             "%s:\n",
+             id.c_str(), id.c_str());
+    }
+
+    void close_symbol(const std::string&) override {
+        if(! cdata.empty() ) emit(".section __TEXT,__const\n%s", c(cdata));
+        cdata.clear();
+        emit("\n");
+    }
+
+    void string_data(int id, const std::string& bytes) override {
+        cdata += ".p2align 3\n.LS" + std::to_string(id) + ":\n" + byte_line(bytes);
+    }
+
+    void label_address(int r, const std::string& label) override {
+        I("adrp", xr(r), label + "@PAGE");
+        I("add", xr(r), xr(r), label + "@PAGEOFF");
+    }
+
+    // Through the GOT, as on Linux: a function of this object or of a dylib.
+    void function_address(const std::string& fn, int r) override {
+        I("adrp", xr(r), sym(fn) + "@GOTPAGE");
+        I("ldr", xr(r), "[" + xr(r) + ", " + sym(fn) + "@GOTPAGEOFF]");
+    }
+
+    void system_call(long long number) override {
+        load_imm(16, number);
+        I("svc", "#0x80");
+        I("cneg", "x0", "x0", "cs");    // carry: x0 is the errno
+    }
+
+    void close_entry() override {
+        system_call(1);                 // exit(w0)
+    }
+
+public:
+    using aarch64_linux::aarch64_linux;
+
+    // Mach-O needs no declaration of an undefined symbol
+    void extern_op(extern_op_t op) override { externs.insert(op.name); }
+}; 
+#include "src/codegen/interface.hpp"
+#include "src/externs.hpp"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include "libs.hpp"
+#include "samar.hpp"
+
+/*
+ * macOS: on a Mac, clang links with the SDK of Xcode (libSystem). Anywhere else, ld64.lld does,
+ * with the SDK of MACOS_SDK (or SDKROOT) when there is one, and otherwise with a description of
+ * libSystem made here ({tbd}): every Mach-O executable has to load libSystem, and a program with
+ * no extern only needs its name. With that one, an extern is looked up when the program runs
+ * (-undefined dynamic_lookup), as nothing here can check it.
+ *
+ * What the Sake receives besides the usual paths: {libs} (-L, -l, -rpath) and {sys}, what links
+ * libSystem when cross compiling.
+ */
+class aarch64_darwin_behaviour : public behaviour_interface_methods {
+public:
+    aarch64_darwin_behaviour() { max_int = 2048; }
+    bool supports_libs() const override { return true; }
+    void build(char *sake, std::filesystem::path path, std::string output, std::string extra) override {
+        auto _asm     = (path / "asm.s").string();
+        auto  obj     = (path / "m.o").string();
+        auto  bin     = (path / "bin").string();
+        auto  archive = (path / "archive.a").string();
+        auto  shared  = (path / "shared.dylib").string();
+        std::string link_flags = linker_flags(output);
+        std::string sys = cross_system(path);
+        SamarState *samar = __samar_load(sake);
+        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
+        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
+        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
+        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
+        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
+        __samar_push_arg   (samar, (char*) "sys",     (char*) sys.c_str());
+        __samar_call_runner(samar, (char*) ("aarch64::darwin::" + runner(output)).c_str());
+    }
+private:
+    static std::string sh_quote(const std::string &s) {
+        std::string r = "'";
+        for( char c : s ) {
+            if( c == '\'' ) r += "'\\''";
+            else            r += c;
+        }
+        return r + "'";
+    }
+
+    // libSystem for ld64.lld (not used on a Mac, where clang knows the SDK)
+    static std::string cross_system(const std::filesystem::path& path) {
+        for( const char* var : { "MACOS_SDK", "SDKROOT" } )
+            if( const char* sdk = std::getenv(var); sdk && *sdk )
+                return "-syslibroot " + sh_quote(sdk) + " -lSystem";
+
+        auto tbd = path / "libSystem.tbd";
+        std::ofstream(tbd) <<
+            "--- !tapi-tbd\n"
+            "tbd-version: 4\n"
+            "targets: [ arm64-macos ]\n"
+            "install-name: '/usr/lib/libSystem.B.dylib'\n"
+            "current-version: 1311\n"
+            "exports:\n"
+            "  - targets: [ arm64-macos ]\n"
+            "    symbols: [ dyld_stub_binder ]\n"
+            "...\n";
+        return sh_quote(tbd.string()) + " -undefined dynamic_lookup";
+    }
+
+    // The libs are searched in ./libs and ~/.carla/shared, like on Linux; a dylib is found by
+    // the rpath when the program runs.
+    std::string linker_flags(const std::string &output) const {
+        if( libs.empty() || output == "static-archive" ) return "";
+
+        auto lib_dir = (std::filesystem::current_path() / "libs").string();
+        const char* home = std::getenv("HOME");
+        auto home_lib = home
+            ? (std::filesystem::path(home) / ".carla" / "shared").string()
+            : std::string{};
+
+        std::string flags = "-L " + sh_quote(lib_dir);
+        if( !home_lib.empty() )
+            flags += " -L " + sh_quote(home_lib);
+
+        bool has_shared = false;
+        for( const auto &lib : libs ) {
+            switch(lib.kind) {
+                case lib_kind::shared:
+                    flags += " -l" + lib.name;
+                    has_shared = true;
+                    break;
+                case lib_kind::static_:
+                    // ld64 has no -Bstatic: the archive itself
+                    flags += " " + sh_quote(lib_dir + "/lib" + lib.name + ".a");
+                    break;
+            }
+        }
+        if( has_shared && output != "static-archive" ) {
+            flags += " -rpath " + sh_quote(lib_dir);
+            if( !home_lib.empty() )
+                flags += " -rpath " + sh_quote(home_lib);
         }
         return flags;
     }

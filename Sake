@@ -73,6 +73,15 @@ rule esp_idf {
        "(e.g. . ~/esp/esp-idf/export.sh) before building."
 }
 
+// Missing clang (it assembles Mach-O for macOS; on a Mac it comes with Xcode).
+rule clang_tool {
+   when $os -eq "aarch64-macos" {
+       die "{@} is not installed. It assembles and links for macOS.\n"
+           "Try installing it with:\n\~> xcode-select --install"
+   }
+   die "{@} is not installed, or is out of your PATH. It assembles Mach-O objects for macOS (clang)."
+}
+
 // Missing Android NDK tool.
 rule android_ndk {
    die "{@} is not installed, or is out of your PATH. It is part of the Android NDK, used to build for Android.\n"
@@ -329,6 +338,59 @@ aarch64::linux {
        when $os -eq "aarch64-linux" {
            `as {asm} -o {obj}`
            `ld -O3 -shared {obj} {libs} -o {shared}`
+       }
+   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// AArch64 macOS (Apple Silicon; clang's assembler, Mach-O)
+// On a Mac, clang links with the SDK of Xcode. Elsewhere, ld64.lld does, with {sys}: the SDK of
+// MACOS_SDK/SDKROOT, or a description of libSystem made by Morgana (see aarch64-darwin/behaviour.hpp).
+// The entry is `__start` (`_start` with Mach-O's `_`). ld64 signs the binary (ad hoc), as arm64 needs.
+// ─────────────────────────────────────────────────────────────
+
+aarch64::darwin {
+   dependencies {
+       clang => clang_tool
+       when $os -ne "aarch64-macos" {
+           "ld64.lld" => lld
+           "llvm-ar"  => llvm_tools
+       }
+   }
+
+   // Executable.
+   runner native_bin {
+       when $os -eq "aarch64-macos" {
+           `clang -arch arm64 -c {asm} -o {obj}`
+           `clang -arch arm64 -Wl,-e,__start {obj} {libs} -o {bin}`
+       }
+       when $os -ne "aarch64-macos" {
+           `clang --target=arm64-apple-macos11 -c {asm} -o {obj}`
+           `ld64.lld -arch arm64 -platform_version macos 11.0 11.0 -e __start {obj} {libs} {sys} -o {bin}`
+       }
+   }
+
+   // Static library (.a).
+   runner static_archive {
+       when $os -eq "aarch64-macos" {
+           `clang -arch arm64 -c {asm} -o {obj}`
+           `rm -f {archive} && ar rcs {archive} {obj}`
+       }
+       when $os -ne "aarch64-macos" {
+           `clang --target=arm64-apple-macos11 -c {asm} -o {obj}`
+           `rm -f {archive} && llvm-ar rcs {archive} {obj}`
+       }
+   }
+
+   // Shared library (.dylib).
+   runner shared_object {
+       when $os -eq "aarch64-macos" {
+           `clang -arch arm64 -c {asm} -o {obj}`
+           `clang -arch arm64 -dynamiclib {obj} {libs} -o {shared}`
+       }
+       when $os -ne "aarch64-macos" {
+           `clang --target=arm64-apple-macos11 -c {asm} -o {obj}`
+           `ld64.lld -arch arm64 -platform_version macos 11.0 11.0 -dylib {obj} {libs} {sys} -o {shared}`
        }
    }
 }
