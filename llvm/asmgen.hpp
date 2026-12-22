@@ -460,6 +460,31 @@ define weak float @__extendhfsf2(half %0) {
 
 )IR";
 
+// The names that llc gives to the same routines on ARM (EABI). GCC's libgcc has none of them (only
+// its own __gnu_d2h_ieee & co.; compiler-rt has them). The EABI passes the arguments in the integer
+// registers even with hard float: arm_aapcscc.
+inline constexpr const char* F16_ARM_IR = R"IR(
+define weak arm_aapcscc i32 @__aeabi_d2h(double %0) {
+  %2 = call half @__truncdfhf2(double %0)
+  %3 = bitcast half %2 to i16
+  %4 = zext i16 %3 to i32
+  ret i32 %4
+}
+define weak arm_aapcscc i32 @__aeabi_f2h(float %0) {
+  %2 = call half @__truncsfhf2(float %0)
+  %3 = bitcast half %2 to i16
+  %4 = zext i16 %3 to i32
+  ret i32 %4
+}
+define weak arm_aapcscc float @__aeabi_h2f(i32 %0) {
+  %2 = trunc i32 %0 to i16
+  %3 = bitcast i16 %2 to half
+  %4 = call float @__extendhfsf2(half %3)
+  ret float %4
+}
+
+)IR";
+
 // A bare-metal core of `llvm@<core>`: `<arch>[+<ext>...]`, as `armv7em+fp` or `riscv32imc`. It is
 // all that the code needs (triple, llc's flags, the runtime's multilib), and it is the same for every
 // vendor: an NXP, a TI or an ST Cortex-M4F are `armv7em+fp`. No os (`no_os`); int, uint and ptr
@@ -846,6 +871,7 @@ private:
              "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n\n",
              larch.triple().c_str());
         emit("%s", F16_IR);
+        if( larch.core && larch.core->triple.rfind("thumb", 0) == 0 ) emit("%s", F16_ARM_IR);
         // MinGW: llc calls __main (static constructors, from libgcc's crt) at the start of `main`.
         // Carla has none and starts at __carla_start without that crt.
         if( larch.os == "windows" ) emit("define weak void @__main() {\n\tret void\n}\n\n");

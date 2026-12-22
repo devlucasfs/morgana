@@ -245,6 +245,18 @@ define dso_local void @__carla_board_free(ptr nofree noundef readnone captures(n
   ret void
 }
 
+define weak dso_local void @__aeabi_unwind_cpp_pr0() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr1() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr2() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
 define dso_local void @__carla_halt() local_unnamed_addr noinline noreturn nounwind optsize "no-builtins" {
   br label %1
 
@@ -543,6 +555,18 @@ define dso_local noundef ptr @__carla_board_alloc(i64 noundef %0) local_unnamed_
 }
 
 define dso_local void @__carla_board_free(ptr nofree noundef readnone captures(none) %0) local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr0() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr1() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr2() local_unnamed_addr nounwind optsize "no-builtins" {
   ret void
 }
 
@@ -851,6 +875,18 @@ define dso_local noundef ptr @__carla_board_alloc(i64 noundef %0) local_unnamed_
 }
 
 define dso_local void @__carla_board_free(ptr nofree noundef readnone captures(none) %0) local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr0() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr1() local_unnamed_addr nounwind optsize "no-builtins" {
+  ret void
+}
+
+define weak dso_local void @__aeabi_unwind_cpp_pr2() local_unnamed_addr nounwind optsize "no-builtins" {
   ret void
 }
 

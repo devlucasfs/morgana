@@ -46,6 +46,12 @@ void *__carla_board_alloc(u64 size) {
 
 void __carla_board_free(void *p) { (void)p; }
 
+// The unwind tables of the functions name these. Nothing unwinds in Carla: without them here, the
+// link takes GCC's whole C++ unwinder from libgcc (20 KB of flash), which needs an abort() too.
+__attribute__((weak)) void __aeabi_unwind_cpp_pr0(void) {}
+__attribute__((weak)) void __aeabi_unwind_cpp_pr1(void) {}
+__attribute__((weak)) void __aeabi_unwind_cpp_pr2(void) {}
+
 __attribute__((noinline, noreturn)) void __carla_halt(void) {
     for( ;; ) __asm__ volatile("wfi");
 }
