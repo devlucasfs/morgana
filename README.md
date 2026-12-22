@@ -73,7 +73,7 @@ $ morgana build -o x86_64-optimized
         <td>🟡 (In progress)</td>
         <td>🟡 (Just cross-compiling)</td>
         <td>🟡 (Just cross-compiling)</td>
-        <td>❌</td>
+        <td>🟡 macOS (<code>aarch64-darwin</code>)</td>
         <td>❌</td>
     </tr>
     <tr>
@@ -141,6 +141,16 @@ $ morgana build -o x86_64-optimized
         <td>❌</td>
     <tr>
 </table>
+
+### macOS (`aarch64-darwin`)
+
+Apple Silicon: Mach-O, assembled by clang. On a Mac, `carla build` (or `-t aarch64-darwin`) links with Xcode's SDK. From Linux it cross compiles with `ld64.lld`: with the SDK of `MACOS_SDK` (or `SDKROOT`) when there is one, and otherwise with a description of libSystem made by Morgana, enough for a program without externs. The binary is signed ad hoc by the linker, as arm64 needs.
+
+```sh
+carla build -t aarch64-darwin
+```
+
+The system calls are XNU's (BSD numbers, `x16` and `svc #0x80`); an error comes back as `-errno`, as on Linux. Not done yet: Apple passes the variadic arguments of a C function on the stack, so an `extern` such as `printf` doesn't get them (Carla's own functions are not affected).
 
 ### The `llvm` extensor
 
