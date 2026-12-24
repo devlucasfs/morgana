@@ -1492,6 +1492,8 @@ inline Code turn_loops(Code in) {
             out.push_back(test);
             out.push_back(label_op{ inside });
             for( std::size_t k = b + 1; k < j; k++ ) {
+                // it is before the loop now: a second one would be another place with the same name
+                if( auto* a = std::get_if<alloc_op>(&in[k]); a && wanted.count(a->dst) ) continue;
                 rename(in[k], false);
                 out.push_back(in[k]);
                 for( const auto& [r, v] : variable )
