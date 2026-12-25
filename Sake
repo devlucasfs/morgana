@@ -123,7 +123,7 @@ avr_atmega328p::arduino {
            // Assemble and link into an ELF.
            // -nostartfiles: skip the default startup files (the program provides its own).
            // -mmcu=atmega328p: select the target MCU. -Os: optimize for size.
-           `avr-gcc -nostartfiles -mmcu=atmega328p -Wall -Os -o {elf} {asm}`
+           `avr-gcc -nostartfiles -mmcu=atmega328p -mrelax -Wl,--gc-sections -Wall -Os -o {elf} {file}`
 
            // Produce the HEX image consumed by `upload`, dropping the .eeprom section.
            `avr-objcopy -O ihex -R .eeprom {elf} {hex}`
@@ -682,12 +682,15 @@ llvm::esp_idf {
        opt         => llvm_tools
        llc         => llvm_tools
        "llvm-ar"   => llvm_tools
+       "llvm-objcopy" => llvm_tools
        "idf.py"    => esp_idf
        "esptool.py" => esp_idf
    }
 
    runner native_bin {
        `opt -O3 {asm} | llc -O3 {llc_flags} -filetype=obj -o {obj}`
+       // only app_main is global: the ROM and the IDF have functions with the names of the program's (write...)
+       `llvm-objcopy --keep-global-symbol=app_main {obj}`
        `rm -f {lib} && llvm-ar rcs {lib} {obj}`
        // app_main's stack: 16 KiB (the IDF's 3.5 KiB is too little for printf's frames)
        `cd {idf} && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig)`

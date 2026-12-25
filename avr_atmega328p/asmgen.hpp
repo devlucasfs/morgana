@@ -105,6 +105,8 @@ private:
     std::unordered_map<std::string, Entry>                    vars;      // reset at every function
     std::unordered_map<std::string, std::string>              fn_alias;  // `move g, f` where f is a function
     std::unordered_set<std::string>                           externs;
+    long                                                      frame_text[4] = { -1, -1, -1, -1 };   // where the prologue makes the frame
+    bool                                                      any_stack = false;   // parameters on the stack
     std::unordered_map<std::string, int>                      strings;   // literal bytes -> .LS<n>
     std::unordered_map<std::string, std::vector<std::size_t>> fn_sigs;   // parameter sizes on the wire
     int nstrings = 0;
@@ -693,6 +695,8 @@ private:
                 break;
             }
             case Loc::Space::mem:
+                // the first 64 ports are also instructions: 1 cycle, not 2
+                if( l.addr + k >= 0x20 && l.addr + k < 0x60 ) { I("in", rg(dst), num(static_cast<long long>(l.addr + k) - 0x20)); break; }
                 I("lds", rg(dst), num(static_cast<long long>(l.addr) + static_cast<long long>(k)));
                 break;
             case Loc::Space::io:
@@ -712,6 +716,7 @@ private:
                 break;
             }
             case Loc::Space::mem:
+                if( l.addr + k >= 0x20 && l.addr + k < 0x60 ) { I("out", num(static_cast<long long>(l.addr + k) - 0x20), rg(src)); break; }
                 I("sts", num(static_cast<long long>(l.addr) + static_cast<long long>(k)), rg(src));
                 break;
             case Loc::Space::io:
@@ -750,15 +755,53 @@ private:
         bool old = into;
         into = false;
 
+        // the time of the stdlib's HAL: a program that declares one of these has the counter, in which
+        // the timer 0 adds one each 256 of its ticks
+        const bool clock = externs.count("__carla_avr_ticks") || externs.count("__carla_avr_overflows");
+
         emit(".section .vectors,\"ax\",@progbits\n"
              ".global __vectors\n"
              "__vectors:\n"
              "jmp %s\n"
-             ".rept 25\n"
+             ".rept 15\n"
+             "jmp __bad_interrupt\n"
+             ".endr\n"
+             "jmp %s\n"
+             ".rept 9\n"
              "jmp __bad_interrupt\n"
              ".endr\n"
              ".weak __bad_interrupt\n\n",
-             entry_id);
+             entry_id, clock ? "__carla_avr_timer" : "__bad_interrupt");
+
+        if( clock )
+            emit(".section .data\n"
+                 "__carla_avr_count: .long 0\n"
+                 ".section .text.__carla_avr_timer,\"ax\",@progbits\n"
+                 "__carla_avr_timer:\n"
+                 "\tpush r24\n\tin r24, 0x3f\n\tpush r24\n"
+                 "\tlds r24, __carla_avr_count\n\tsubi r24, 0xFF\n\tsts __carla_avr_count, r24\n"
+                 "\tlds r24, __carla_avr_count+1\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+1, r24\n"
+                 "\tlds r24, __carla_avr_count+2\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+2, r24\n"
+                 "\tlds r24, __carla_avr_count+3\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+3, r24\n"
+                 "\tpop r24\n\tout 0x3f, r24\n\tpop r24\n\treti\n"
+                 // uint32: how many times the timer went round
+                 "__carla_avr_overflows:\n"
+                 "\tin r18, 0x3f\n\tcli\n"
+                 "\tlds r22, __carla_avr_count\n\tlds r23, __carla_avr_count+1\n"
+                 "\tlds r24, __carla_avr_count+2\n\tlds r25, __carla_avr_count+3\n"
+                 "\tout 0x3f, r18\n\tret\n"
+                 // uint32: its ticks, with the ones of a round that the interrupt still has to add
+                 "__carla_avr_ticks:\n"
+                 "\tin r18, 0x3f\n\tcli\n"
+                 "\tin r22, 0x26\n"
+                 "\tlds r23, __carla_avr_count\n\tlds r24, __carla_avr_count+1\n\tlds r25, __carla_avr_count+2\n"
+                 "\tsbis 0x15, 0\n\trjmp 1f\n\tcpi r22, 0xFF\n\tbreq 1f\n"
+                 "\tsubi r23, 0xFF\n\tsbci r24, 0xFF\n\tsbci r25, 0xFF\n"
+                 "1:\tout 0x3f, r18\n\tret\n\n");
+
+        // void (uint16 n): 4n cycles
+        if( externs.count("__carla_avr_wait") )
+            emit(".section .text.__carla_avr_wait,\"ax\",@progbits\n__carla_avr_wait:\n\tsbiw r24, 1\n\tbrne __carla_avr_wait\n\tret\n\n");
 
         into = old;
     }
@@ -829,12 +872,13 @@ public:
         if( is_entry ) emit_vectors(id);
 
         into = false;
-        emit(".text\n"
+        // its own section: the linker leaves out the ones that nobody calls
+        emit(".section .text.%s,\"ax\",@progbits\n"
              ".globl %s\n"
              ".type %s, @function\n"
              "%s:\n"
              ".LFP%d:\n",
-             repeat3(id),
+             id, repeat3(id),
              func);
 
         into = true;
@@ -864,12 +908,15 @@ public:
             I("cpc", "r27", "r16");
             I("brne", cp);
         } else {
+            frame_text[0] = std::ftell(output);
             I("push", "r28");
             I("push", "r29");
+            frame_text[1] = std::ftell(output);
             for( int r : pushed_pairs ) { I("push", rg(r)); I("push", rg(r + 1)); }
         }
 
         // Y = SP; Y -= frame; SP = Y   (slots live at Y+1 .. Y+frame)
+        frame_text[2] = std::ftell(output);
         I("in", "r28", "0x3d");
         I("in", "r29", "0x3e");
         I("subi", "r28", "lo8(.LFRAME" + f + ")");
@@ -879,6 +926,7 @@ public:
         I("out", "0x3e", "r29");
         I("out", "0x3f", "r0");
         I("out", "0x3d", "r28");
+        frame_text[3] = std::ftell(output);
 
         fn_ret  = prologue.ret;
         fn_sret = is_tuple(fn_ret);
@@ -902,7 +950,7 @@ public:
             param_slots.push_back(make_slot(prologue.params[k], static_cast<int>(k)));
 
         // parameters that arrive in registers
-        bool any_stack = false;
+        any_stack = false;
 
         for( std::size_t k = 0; k < prologue.params.size(); k++ ) {
             const ArgLoc& a = plan[idx + k];
@@ -956,6 +1004,18 @@ public:
         const char *id = c(current);
         const std::size_t frame = normalized_stacksz();
 
+        // nothing in the frame: Y isn't used, and what made it is taken out (pins, registers: the
+        // functions of a HAL are 2 or 3 instructions)
+        const bool bare = current != entrypoint && frame == 0 && !any_stack && frame_text[0] >= 0;
+        if( bare ) {
+            const long end = std::ftell(output);
+            for( int k = 0; k < 4; k += 2 ) {
+                std::fseek(output, frame_text[k], SEEK_SET);
+                for( long at = frame_text[k]; at < frame_text[k + 1]; at++ ) std::fputc('\n', output);
+            }
+            std::fseek(output, end, SEEK_SET);
+        }
+
         into = false;
         emit(".set .LFRAME%d, %zu\n", func,  frame);
         emit(".LFE%d:\n", func);
@@ -975,14 +1035,18 @@ public:
                 I("sbci", "r29", num((c16 >> 8) & 0xFF));
             }
 
-            I("in", "r0", "0x3f");
-            I("cli");
-            I("out", "0x3e", "r29");
-            I("out", "0x3f", "r0");
-            I("out", "0x3d", "r28");
+            if(! bare ) {
+                I("in", "r0", "0x3f");
+                I("cli");
+                I("out", "0x3e", "r29");
+                I("out", "0x3f", "r0");
+                I("out", "0x3d", "r28");
+            }
             for( auto it = pushed_pairs.rbegin(); it != pushed_pairs.rend(); ++it ) { I("pop", rg(*it + 1)); I("pop", rg(*it)); }
-            I("pop", "r29");
-            I("pop", "r28");
+            if(! bare ) {
+                I("pop", "r29");
+                I("pop", "r28");
+            }
             I("ret");
         }
 
@@ -1188,6 +1252,76 @@ public:
         }
 
         I("jmp", ".LFE" + std::to_string(func));
+    }
+
+    // One bit of the first 32 registers, when nobody wants what was there: the hardware also changes them, and
+    // only `sbi` and `cbi` can't be cut by it. A 1 written in PINx turns over the bit of PORTx, 2 further.
+    bool one_instruction(const atomic_op_t& op) {
+        if( ! op.dst.empty() || size_of(op.type) != 1 || op.args.size() != 2 || ! op.args[0].literal || ! op.args[1].literal ) return false;
+        long long port = parse_lit(op.args[0].text) - 0x20;
+        const unsigned v = static_cast<unsigned>(parse_lit(op.args[1].text)) & 0xFF, bits = op.op == "and" ? ~v & 0xFF : v;
+        if( port < 0 || port > 0x1F || ! bits || (bits & (bits - 1)) ) return false;
+
+        const char* mn = op.op == "or" ? "sbi" : op.op == "and" ? "cbi" : nullptr;
+        if( op.op == "xor" && (port == 0x05 || port == 0x08 || port == 0x0B) ) { mn = "sbi"; port -= 2; }
+        if(! mn ) return false;
+
+        long long bit = 0;
+        while( !(bits >> bit & 1) ) bit++;
+        I(mn, num(port), num(bit));
+        return true;
+    }
+
+    // There is one core, so it's enough that no interrupt comes in the middle. The address in X, the
+    // values from r18 (and r22, in `cas`), SREG in r0; the old bytes take the place of the first value.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) return;
+        if( op.op == "pause" ) { I("nop"); return; }
+
+        const std::size_t n = size_of(op.type);
+        if( one_instruction(op) ) return;
+        if( op.op == "cas" && n > 4 )
+            throw std::runtime_error("codegen: `atomic cas` of avr_atmega328p goes up to 32 bits");
+        if( op.args.size() > 2 ) load_operand_bytes(22, n, op.args[2]);
+        if( op.args.size() > 1 ) load_operand_bytes(18, n, op.args[1]);
+        load_operand_bytes(26, 2, op.args[0]);
+
+        const bool single = n == 1 && (op.op == "load" || op.op == "store");
+        if(! single ) { I("in", "r0", "0x3F"); I("cli"); }
+        if( op.op == "cas" ) {
+            const std::string other = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            for( std::size_t k = 0; k < n; k++ ) {
+                I("ld", "r30", "X+");
+                I(k ? "cpc" : "cp", "r30", rk(18, k));
+                I("mov", rk(18, k), "r30");
+            }
+            I("brne", other);
+            for( std::size_t k = n; k-- > 0; ) I("st", "-X", rk(22, k));
+            into = false; emit("%s:\n", other.c_str()); into = true;
+        } else {
+            static const std::unordered_map<std::string, std::pair<const char*, const char*>> mn = {
+                { "add", { "add", "adc" } }, { "sub", { "sub", "sbc" } }, { "and", { "and", "and" } },
+                { "or", { "or", "or" } }, { "xor", { "eor", "eor" } },
+            };
+            for( std::size_t k = 0; k < n; k++ ) {
+                if( op.op == "load" )  { I("ld", rk(18, k), "X+"); continue; }
+                if( op.op == "store" ) { I("st", "X+", rk(18, k)); continue; }
+                I("ld", "r30", "X");
+                if( op.op == "swap" ) I("mov", "r31", rk(18, k));
+                else {
+                    I("mov", "r31", "r30");
+                    I(k ? mn.at(op.op).second : mn.at(op.op).first, "r31", rk(18, k));
+                }
+                I("st", "X+", "r31");
+                I("mov", rk(18, k), "r30");
+            }
+        }
+        if(! single ) I("out", "0x3F", "r0");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        store_slot_bytes(18, d.slot_bytes, d.off);
+        vars[op.dst] = d;
     }
 
     void syscall_op(syscall_op_t) override {
@@ -1607,6 +1741,32 @@ public:
 
     void loc_set_op(loc_set_op_t op) override {
         const std::size_t N = loc_bytes(op.loc);
+
+        // a value known now is a mask: one bit of the first ports is `sbi` or `cbi`, 2 cycles that
+        // an interrupt can't split
+        if( op.value.literal && op.loc.space != Loc::Space::reg ) {
+            const std::uint64_t field = width_mask(op.width) << op.lo;
+            const std::uint64_t ones  = (static_cast<std::uint64_t>(parse_lit(op.value.text)) & width_mask(op.width)) << op.lo;
+            // the ports are also memory, 0x20 further
+            const std::uint64_t port  = op.loc.space == Loc::Space::io ? op.loc.addr
+                                      : op.loc.space == Loc::Space::mem ? op.loc.addr - 0x20 : 0x40;
+            if( N == 1 && op.width == 1 && port < 0x20 ) {
+                I(ones ? "sbi" : "cbi", num(port), num(op.lo));
+                return;
+            }
+            for( std::size_t k = 0; k < N; k++ ) {
+                const std::uint64_t mask = field >> (8 * k) & 0xFF, bits = ones >> (8 * k) & 0xFF;
+                if(! mask ) continue;
+                if( mask != 0xFF ) loc_rd(26, op.loc, k);
+                if( mask == 0xFF ) I("ldi", "r26", num(bits));
+                else {
+                    if( bits != mask ) I("andi", "r26", num(~mask & 0xFF));
+                    if( bits )         I("ori", "r26", num(bits));
+                }
+                loc_wr(26, op.loc, k);
+            }
+            return;
+        }
 
         // r18.. <- (value & width_mask) << lo
         load_operand_bytes(18, N, op.value);

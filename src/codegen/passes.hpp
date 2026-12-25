@@ -45,6 +45,15 @@ struct Options {
     bool selects     = true;    // select_values: the backend has `select_op`
 };
 
+// Runs code that isn't seen here, or shares the memory with the ones that do: nothing that was read
+// before is still known after it, and no loop with one inside is changed.
+inline bool opaque(const Instruction& i) {
+    if( auto* o = std::get_if<deref_op>(&i) )  return o->forced;
+    if( auto* o = std::get_if<storep_op>(&i) ) return o->forced;
+    return std::holds_alternative<call_op>(i) || std::holds_alternative<call_indirect_op>(i) || std::holds_alternative<syscall_op>(i)
+        || std::holds_alternative<atomic_op>(i) || std::holds_alternative<thread_op>(i);
+}
+
 // Calls `use` on every name an instruction reads (or stores to) and then `def` on those it makes.
 template<class Def, class Use>
 void each_name(Instruction& ins, Def def, Use use) {
@@ -64,7 +73,8 @@ void each_name(Instruction& ins, Def def, Use use) {
             if constexpr( std::is_same_v<T, call_indirect_op> ) use(o.target);
             if constexpr( requires { o.src; } )   use(o.src);
             if constexpr( requires { o.value; } ) operand(o.value);
-            if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op> )
+            if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op>
+                       || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> )
                 for( auto& a : o.args ) operand(a);
         }
         if constexpr( requires { o.dst; } ) if(! o.dst.empty() ) def(o.dst);
@@ -382,6 +392,7 @@ struct Shape {
         else if( auto* o = std::get_if<deref_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<select_op>(&ins) )  types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<call_op>(&ins) )    types.emplace(o->dst, o->ret);
+        else if( auto* o = std::get_if<atomic_op>(&ins) )  types.emplace(o->dst, o->type);
     }
 
     explicit Shape(Code& in, bool find_loops = true) {
@@ -674,7 +685,8 @@ void each_operand(Instruction& ins, F f) {
         using T = std::decay_t<decltype(o)>;
         if constexpr( std::is_same_v<T, binary_op> || std::is_same_v<T, select_op> ) { f(o.a); f(o.b); }
         else if constexpr( std::is_same_v<T, store_op> || std::is_same_v<T, storep_op> || std::is_same_v<T, ret_op> ) f(o.value);
-        else if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op> )
+        else if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op>
+                        || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> )
             for( auto& a : o.args ) f(a);
     }, ins);
 }
@@ -884,7 +896,11 @@ inline bool thread_jumps(Code& in) {
             if( to != target ) { target = to; changed = true; }
             break;
         }
-        if( br ) learn(! br->nonzero), known = facts;           // it goes on: the other answer
+        if( br ) {                                              // it goes on: the other answer, and
+            facts = known;                                      // nothing of what the target would store
+            learn(! br->nonzero);
+            known = facts;
+        }
         if( jump ) { known.clear(); copies.clear(); }
     }
     if(! before.empty() ) in = rebuild(in, before, {});
@@ -930,6 +946,9 @@ inline bool remove_dead(Code& in) {
                 const bool divides = o->op.size() == 4 && o->op[0] != 'f' && (o->op.compare(1, 3, "div") == 0 || o->op.compare(1, 3, "rem") == 0);
                 dead |= unused(o->dst) && (! divides || o->b.literal);
             }
+            else if( auto* o = std::get_if<atomic_op>(&ins) ) {      // it's still done, but what was there isn't read
+                if( ! o->dst.empty() && o->op != "load" && unused(o->dst) ) { o->dst.clear(); again = true; }
+            }
             else if( auto* o = std::get_if<cast_op>(&ins) )   dead |= unused(o->dst);
             else if( auto* o = std::get_if<load_op>(&ins) )   dead |= unused(o->dst);
             else if( auto* o = std::get_if<select_op>(&ins) ) dead |= unused(o->dst);
@@ -969,8 +988,7 @@ inline Code share_values(Code in) {
     auto kind = [](const Ty& t) { return ":" + std::to_string(static_cast<int>(t.kind)); };
 
     for( auto& ins : in ) {
-        if( std::holds_alternative<label_op>(ins) || std::holds_alternative<call_op>(ins)
-         || std::holds_alternative<call_indirect_op>(ins) || std::holds_alternative<syscall_op>(ins) ) { have.clear(); continue; }
+        if( std::holds_alternative<label_op>(ins) || opaque(ins) ) { have.clear(); continue; }
         if( auto* st = std::get_if<store_op>(&ins) ) { version[s.root(st->target)]++; continue; }
         if( std::holds_alternative<storep_op>(ins) ) { memory++; continue; }
 
@@ -1033,7 +1051,7 @@ Code sum_vectors(Code in, Size size_of) {
         if( size_of(s.allocs.at(i)) != 8 || size_of(s.allocs.at(total)) != 8 || ! s.fixed_in(test->b, l) ) continue;
         if( scale->op != "mul" || ! is(scale->a, i) || ! decimal(scale->b, eight) || eight != 8 || ! wide(scale) ) continue;
         if( place->op != "add" || ! is(place->b, scale->dst) || ! s.fixed_in(place->a, l) || ! wide(place) ) continue;
-        if( value->via_lea || s.root(value->src) != place->dst || ! scalar(value->type) || size_of(value->type) != 8 ) continue;
+        if( value->forced || value->via_lea || s.root(value->src) != place->dst || ! scalar(value->type) || size_of(value->type) != 8 ) continue;
         if( add->op != "add" || ! wide(add) || ! is(keep->value, add->dst)
             || ! ((is(add->a, total) && is(add->b, value->dst)) || (is(add->b, total) && is(add->a, value->dst))) ) continue;
         if( next->op != "add" || ! wide(next) || ! is(next->a, i) || ! decimal(next->b, one) || one != 1
@@ -1087,8 +1105,7 @@ Code split_addresses(Code in, Size size_of) {
         bool simple = true;
         for( const Loop& o : s.loops ) simple &= ! (o.first > l.first && o.last < l.last);
         for( std::size_t i = l.first; i <= l.last && simple; i++ )
-            simple = ! std::holds_alternative<call_op>(in[i]) && ! std::holds_alternative<call_indirect_op>(in[i])
-                  && ! std::holds_alternative<syscall_op>(in[i]);
+            simple = ! opaque(in[i]);
         if(! simple ) continue;
 
         std::unordered_map<std::string, std::string> bases;

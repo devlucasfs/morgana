@@ -822,7 +822,7 @@ protected:
         emit(".LFE%d:\n", func);
         into = true;
         emit("movq %%rax, %%rdi\n"
-             "movl $60, %%eax\n"
+             "movl $231, %%eax\n"
              "syscall\n");
     }
 
@@ -1808,6 +1808,89 @@ public:
 
         load_imm(RAX, parse_lit(op.number));
         I("syscall");
+
+        Entry d = make_result(make_ty(morgana_type::mi64));
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    // The address in rcx and the values in rdx and r8, which every ABI lets a call lose. A `mov` is
+    // enough to read; what stores is locked (`xchg` always is), so it's never seen out of order.
+    void atomic_op(atomic_op_t op) override {
+        // The processor only lets a load go before an older store: nothing but seq_cst has to stop that
+        const bool total = op.order == "seq_cst";
+        if( op.op == "fence" ) { if( total ) I("mfence"); return; }
+        if( op.op == "pause" ) { I("pause"); return; }
+
+        static const R ARG[3] = { RCX, RDX, R8 };
+        std::vector<Move> moves;
+        for( std::size_t k = 0; k < op.args.size(); k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::size_t n = size_of(op.type);
+        const std::string s = sfx(n), at = "(%rcx)", ax = rn(RAX, n), dx = rn(RDX, n), r8 = rn(R8, n);
+        R out = RDX;
+
+        if( op.op == "store" && ! total )         I("mov" + s, dx, at);
+        else if( op.op == "store" || op.op == "swap" ) I("xchg" + s, dx, at);
+        else if( op.op == "load" )                { I("mov" + s, at, ax); out = RAX; }
+        else if( op.dst.empty() && op.op != "cas" ) I("lock " + op.op + s, dx, at);      // add, sub, and, or, xor
+        else if( op.op == "add" )                 I("lock xadd" + s, dx, at);
+        else if( op.op == "sub" )                 { I("neg" + s, dx); I("lock xadd" + s, dx, at); }
+        else if( op.op == "cas" ) {
+            I("movq", "%rdx", "%rax");
+            I("lock cmpxchg" + s, r8, at);
+            out = RAX;
+        } else {                                                        // and, or, xor
+            const std::string again = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            I("mov" + s, at, ax);
+            into = false; emit("%s:\n", c(again)); into = true;
+            I("movq", "%rax", "%r8");
+            I(op.op + s, dx, r8);
+            I("lock cmpxchg" + s, r8, at);
+            I("jne", again);
+            out = RAX;
+        }
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        put(out, d);
+        vars[op.dst] = d;
+    }
+
+    // clone and exit go straight to the kernel. What the new thread needs is left in its stack: when it
+    // wakes up it has no frame, and none of this function's variables.
+    void thread_op(thread_op_t op) override {
+        std::vector<Move> moves;
+        if( op.op == "end" ) {
+            moves.push_back(move_of(RDI, op.args[0]));
+            moves.push_back(move_of(RSI, op.args[1]));
+            move_all(std::move(moves));
+            emit("movl $11, %%eax\n" "syscall\n" "xorl %%edi, %%edi\n" "movl $60, %%eax\n" "syscall\n" "ud2\n");
+            return;
+        }
+        static const R ARG[5] = { R8, R9, RSI, RDI, RDX };      // function, argument, stack, flags, id
+        for( std::size_t k = 0; k < 5; k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::string old = ".LTH" + std::to_string(func) + "_" + std::to_string(pc);
+        emit("movq %%r8, -16(%%rsi)\n"
+             "movq %%r9, -8(%%rsi)\n"
+             "subq $16, %%rsi\n"
+             "movq %%rdx, %%r10\n"
+             "xorl %%r8d, %%r8d\n"
+             "movl $56, %%eax\n"
+             "syscall\n"
+             "testq %%rax, %%rax\n"
+             "jnz %s\n"
+             "xorl %%ebp, %%ebp\n"
+             "popq %%rax\n"
+             "popq %%rdi\n"
+             "call *%%rax\n"
+             "xorl %%edi, %%edi\n"
+             "movl $60, %%eax\n"
+             "syscall\n", c(old));
+        into = false; emit("%s:\n", c(old)); into = true;
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(RAX, d);

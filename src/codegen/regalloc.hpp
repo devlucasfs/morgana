@@ -240,6 +240,16 @@ public:
                 is_call[i] = true;
                 result(o->dst, i64);
             }
+            else if( auto* o = std::get_if<atomic_op>(&it) ) {       // the registers of a call are the backend's
+                for( const auto& a : o->args ) read(i, a);
+                is_call[i] = true;
+                if(! o->dst.empty() ) result(o->dst, o->type);
+            }
+            else if( auto* o = std::get_if<thread_op>(&it) ) {
+                for( const auto& a : o->args ) read(i, a);
+                is_call[i] = true;
+                if(! o->dst.empty() ) result(o->dst, i64);
+            }
             else if( auto* o = std::get_if<deref_op>(&it) ) {
                 if( o->via_lea ) expose(o->src); else read(i, o->src);
                 result(o->dst, o->type);
@@ -466,7 +476,7 @@ private:
         for( std::size_t i = 1; i + 1 < n; i++ ) {
             auto* load = std::get_if<deref_op>(&ins[first + i]);
             const int t = plan.of_ins[i];
-            if(! load || ! plan.address.count(i) || ! temporary(t) || plan.slots[t].size != 8 ) continue;
+            if(! load || load->forced || ! plan.address.count(i) || ! temporary(t) || plan.slots[t].size != 8 ) continue;
 
             std::size_t k = i + 1;
             while( k < n && (std::holds_alternative<load_op>(ins[first + k]) || std::holds_alternative<move_op>(ins[first + k])) ) k++;

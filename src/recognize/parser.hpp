@@ -209,9 +209,10 @@ struct pack_op          { std::string dst; Ty type; std::vector<std::string> ele
 // types: one per argument, so that the codegen knows what a literal is
 struct call_op          { std::string dst; Ty ret; std::string callee; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
 struct call_indirect_op { std::string dst; Ty ret; std::string target; bool via_lea; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
-struct deref_op         { std::string dst; Ty type; std::string src; bool via_lea; };
+// forced: `volatile`. The read is done as many times as it's written, and in that order
+struct deref_op         { std::string dst; Ty type; std::string src; bool via_lea; bool forced = false; };
 struct store_op         { std::string target; Operand value; };
-struct storep_op        { Ty type; std::string ptr; bool via_lea; Operand value; };
+struct storep_op        { Ty type; std::string ptr; bool via_lea; Operand value; bool forced = false; };
 struct ret_op           { Operand value; };
 struct label_op         { std::string name; };
 struct br_op            { std::string target; };
@@ -223,6 +224,18 @@ struct select_op        { std::string dst; Ty type; std::string cond; Operand a,
 struct vsum_op          { std::string dst; Ty type; Operand ptr, count; };
 struct cast_op          { std::string dst; Ty to, from; std::string src; };
 struct syscall_op       { std::string dst, number; std::vector<Operand> args; };
+// op: load, store, swap, add, sub, and, or, xor (they give what was there), cas (the same: it's equal
+// to what was expected when it stored), fence and pause (no type). args: the address, then the values
+// order: what the other memory operations of this thread can do around it, as in C++. seq_cst if nobody says.
+struct atomic_op        {
+    std::string dst, op; Ty type; std::vector<Operand> args; std::string order = "seq_cst";
+
+    bool acquires() const { return order == "acquire" || order == "acq_rel" || order == "seq_cst"; }     // what is below stays below
+    bool releases() const { return order == "release" || order == "acq_rel" || order == "seq_cst"; }     // what is above stays above
+};
+// Linux only. start: function, argument, top of the stack, flags of clone, address for the id.
+// end: the stack and its size, which is given back; the thread ends there
+struct thread_op        { std::string dst, op; std::vector<Operand> args; };
 struct str_op           { std::string dst, bytes; };
 struct loc_load_op      { std::string dst; Loc loc; };
 struct loc_store_op     { Loc loc; Operand value; };
@@ -235,7 +248,7 @@ struct extract_op       { std::string dst; Ty type; std::string src; std::size_t
 E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
-E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(str_op) \
+E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(str_op) \
 E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op)
 
 #define X(id) , id
@@ -296,9 +309,7 @@ inline std::string invalid_for(const Symbol& s, Use u) {
             return "is not a function";
 
         case Use::address_of:
-            if( s.kind == sym_kind::unfold )
-                return "is only declared with `unfold`; define it before taking its address";
-            return "";
+            return "";      // of an `unfold` too: the definition can come later
 
         case Use::store_target:
             if( s.kind != sym_kind::allocation ) return "is not an allocation";
@@ -876,7 +887,9 @@ inline void parse_destroyer(Ctx& c, const Tk& at) {
                 "The destroyer has more arguments than the function, which takes "
                 + std::to_string(c.current->params.size()));
 
-        if( c.sym.lookup(name.lex).has_value() )
+        // as a local variable, an argument can have the name of a function of the program
+        auto known = c.sym.lookup(name.lex);
+        if( known && known->kind != sym_kind::function && known->kind != sym_kind::unfold )
             fail(c, name, "'" + name.lex + "' is already defined.");
 
         args.push_back({ name.lex, c.current->params[args.size()] });
@@ -964,6 +977,15 @@ inline void parse_storep(Ctx& c) {
     c.emit(storep_op{ type, target.lex, via_lea(p), value });
 }
 
+// volatile storep <type> <ptr>, <value>
+inline void parse_volatile(Ctx& c) {
+    Tk tk = need(c, "storep");
+    if( tk.lex != "storep" )
+        fail(c, tk, "Expected `volatile storep ...` or `<name> = volatile deref ...`, but received '" + tk.lex + "'");
+    parse_storep(c);
+    std::get<storep_op>(c.ins.set.back()).forced = true;
+}
+
 // <name> = alloc <type>
 inline void assign_alloc(Ctx& c, const std::string& dst) {
     Tk type_tk = c.peek();
@@ -979,7 +1001,7 @@ inline void assign_ptr_to(Ctx& c, const std::string& dst) {
     Tk target = need(c, "value name");
     Symbol s = use_as(c, target, Use::address_of);
 
-    if( s.kind == sym_kind::function ) {
+    if( s.kind == sym_kind::function || s.kind == sym_kind::unfold ) {
         c.emit(ptr_to_op{ dst, target.lex, true });
         c.sym.push(dst, value_symbol(make_ty(morgana_type::mptr)));
         return;
@@ -1070,6 +1092,15 @@ inline void assign_deref(Ctx& c, const std::string& dst) {
 
     c.emit(deref_op{ dst, type, source.lex, via_lea(p) });
     c.sym.push(dst, value_symbol(type));
+}
+
+// <name> = volatile deref <type> <ptr>
+inline void assign_volatile(Ctx& c, const std::string& dst) {
+    Tk tk = need(c, "deref");
+    if( tk.lex != "deref" )
+        fail(c, tk, "Expected `<name> = volatile deref ...`, but received '" + tk.lex + "'");
+    assign_deref(c, dst);
+    std::get<deref_op>(c.ins.set.back()).forced = true;
 }
 
 // <name> = syscall <number>, <arg>, ...
@@ -1358,6 +1389,70 @@ inline void assign_extract(Ctx& c, const std::string& dst) {
     c.sym.push(dst, value_symbol(type));
 }
 
+// <name> = atomic <op> [<order>] <type> <ptr>[, <value>[, <value>]]
+// atomic store [<order>] <type> <ptr>, <value>      atomic fence [<order>]      atomic pause
+// order: monotonic, acquire, release, acq_rel or seq_cst (the one of who has none: all the threads see
+// them in the same order). A `cas` that doesn't store is only a load, and has the part of the loads.
+inline void parse_atomic(Ctx& c, const std::string& dst) {
+    static const std::unordered_map<std::string, std::size_t> operations = {
+        { "load", 0 }, { "store", 1 }, { "swap", 1 }, { "add", 1 }, { "sub", 1 }, { "and", 1 }, { "or", 1 },
+        { "xor", 1 }, { "cas", 2 }, { "fence", 0 }, { "pause", 0 },
+    };
+    Tk tk = need(c, "atomic operation");
+    auto it = operations.find(tk.lex);
+    if( it == operations.end() )
+        fail(c, tk, "'" + tk.lex + "' isn't an atomic operation (load, store, swap, add, sub, and, or, xor, cas, fence, pause)");
+
+    const bool gives = tk.lex != "store" && tk.lex != "fence" && tk.lex != "pause";
+    if( gives && dst.empty() )    fail(c, tk, "The result of 'atomic " + tk.lex + "' has to be collected");
+    if(! gives && ! dst.empty() ) fail(c, tk, "'atomic " + tk.lex + "' has no result");
+
+    std::string order = "seq_cst";
+    static const std::unordered_set<std::string> orders = { "monotonic", "acquire", "release", "acq_rel", "seq_cst" };
+    if( orders.count(c.peek().lex) ) {
+        Tk order_tk = c.next();
+        order = order_tk.lex;
+        const bool wrong = tk.lex == "pause" || (tk.lex == "fence" && order == "monotonic")
+                        || (tk.lex == "load"  && (order == "release" || order == "acq_rel"))
+                        || (tk.lex == "store" && (order == "acquire" || order == "acq_rel"));
+        if( wrong ) fail(c, order_tk, "'atomic " + tk.lex + "' can't be '" + order + "'");
+    }
+    if( tk.lex == "fence" || tk.lex == "pause" ) {
+        c.emit(atomic_op{ "", tk.lex, make_ty(morgana_type::mvoid), {}, order });
+        return;
+    }
+
+    Tk type_tk = c.peek();
+    Ty type = need_type(c, "a type");
+    if( is_void(type) || is_tuple(type) || is_vec(type) || is_float(type) || is_wide(type) )
+        fail(c, type_tk, "An atomic operation needs an integer of up to 64 bits or a ptr, but received " + type_name(type));
+
+    std::vector<Operand> args{ read_operand(c, "address") };
+    for( std::size_t k = 0; k < it->second; k++ ) {
+        expect(c, {","});
+        args.push_back(read_operand(c, "value"));
+        match_type(c, tk, args.back(), type);
+    }
+    c.emit(atomic_op{ dst, tk.lex, type, std::move(args), order });
+    if( gives ) c.sym.push(dst, value_symbol(type));
+}
+
+// <name> = thread start <fn ptr>, <argument>, <top of the stack>, <flags>, <address of the id>
+// thread end <stack>, <size>
+inline void parse_thread(Ctx& c, const std::string& dst) {
+    Tk tk = need(c, "thread operation");
+    if( tk.lex != (dst.empty() ? "end" : "start") )
+        fail(c, tk, "Expected `<name> = thread start ...` or `thread end ...`, but received '" + tk.lex + "'");
+
+    std::vector<Operand> args{ read_operand(c, "thread argument") };
+    for( std::size_t k = 1; k < (dst.empty() ? 2u : 5u); k++ ) {
+        expect(c, {","});
+        args.push_back(read_operand(c, "thread argument"));
+    }
+    c.emit(thread_op{ dst, tk.lex, std::move(args) });
+    if(! dst.empty() ) c.sym.push(dst, value_symbol(make_ty(morgana_type::mi64)));
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  Assignment dispatch:  <name> = <statement>
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1382,7 +1477,10 @@ inline void parse_assignment(Ctx& c, const Tk& name_tk) {
     if( s == "call" )           return assign_call(c, name);
     if( s == "call_indirect" )  return assign_call_indirect(c, name);
     if( s == "deref" )          return assign_deref(c, name);
+    if( s == "volatile" )       return assign_volatile(c, name);
     if( s == "syscall" )        return assign_syscall(c, name);
+    if( s == "atomic" )         return parse_atomic(c, name);
+    if( s == "thread" )         return parse_thread(c, name);
     if( s == "str" )            return assign_str(c, name);
     if( s == "cast" )           return assign_cast(c, name);
 
@@ -1405,8 +1503,11 @@ inline Ins parser(std::filesystem::path path, const std::vector<Tk>& tks) {
         { "call",          parse_call_void     },
         { "store",         parse_store         },
         { "storep",        parse_storep        },
+        { "volatile",      parse_volatile      },
         { "br",            parse_br            },
         { "call_indirect", parse_call_indirect },
+        { "atomic",    +[](Ctx& c) { parse_atomic(c, ""); } },
+        { "thread",    +[](Ctx& c) { parse_thread(c, ""); } },
         { "brez",      +[](Ctx& c) { parse_branch(c, false); } },
         { "brnz",      +[](Ctx& c) { parse_branch(c, true);  } },
         { "reg_store", +[](Ctx& c) { parse_loc_store(c, loc_kind::reg);  } },
