@@ -1044,14 +1044,16 @@ public:
         const char *id = c(current);
         const std::string frame = ".LFRAME" + std::to_string(func);
 
+        // Only the entry is global: the ROM's linker scripts set the address of 2000 names (write, read,
+        // memcpy, strlen...) and win over a global function, and the IDF has its own uart_flush and such.
         into = false;
+        if( current == "app_main" ) emit(".globl %s\n", id);
         emit(".text\n"
              ".balign 4\n"
-             ".globl %s\n"
              ".type %s, @function\n"
              "%s:\n"
              ".LFP%d:\n",
-             repeat3(id),
+             repeat2(id),
              func);
 
         into = true;
@@ -1275,6 +1277,13 @@ public:
             return;
         }
 
+        if( ! op.value.literal && is_tuple(op.type) && ! var(op.value.text).addr ) {
+            if( op.via_lea ) lea(ADR, p.off);
+            else             load_word(ADR, p);
+            copy("a15", var(op.value.text).off, "a4", 0, size_of(op.type), align_of(op.type));
+            return;
+        }
+
         const R v = in(ACC, op.value);
 
         if( op.via_lea ) { lea(ADR, p.off); st(v, size_of(op.type), "a4", 0); }
@@ -1357,6 +1366,41 @@ public:
 
         Entry d = make_result(make_ty(morgana_type::mptr));   // 32-bit result
         store_slot(ACC, d, 4);
+        vars[op.dst] = d;
+    }
+
+    // s32c1i stores when the memory has what is in SCOMPARE1, and gives what it had: it only works on 32
+    // bits, of the internal RAM. a2 is the address, a3 and a4 the values.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { I("memw"); return; }
+        if( op.op == "pause" ) { I("nop"); return; }
+        if( size_of(op.type) != 4 )
+            throw std::runtime_error("codegen: the atomic operations of xtensa_lx7 are of 32 bits, not of " + type_name(op.type));
+
+        static const R ARG[3] = { A2, A3, A4 };
+        for( std::size_t k = op.args.size(); k-- > 0; ) load_operand(ARG[k], op.args[k]);
+
+        R out = A5;
+        if( op.releases() ) I("memw");
+        if( op.op == "load" )       I("l32i", "a5", "a2", "0");
+        else if( op.op == "store" ) I("s32i", "a3", "a2", "0");
+        else if( op.op == "cas" )   { I("wsr.scompare1", "a3"); I("s32c1i", "a4", "a2", "0"); out = A4; }
+        else {
+            const std::string label = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            I("l32i", "a4", "a2", "0");
+            into = false; emit("%s:\n", c(label)); into = true;
+            I("mov", "a5", "a4");
+            I("wsr.scompare1", "a5");
+            if( op.op == "swap" ) I("mov", "a4", "a3");
+            else                  I(op.op, "a4", "a5", "a3");
+            I("s32c1i", "a4", "a2", "0");
+            I("bne", "a4", "a5", label);
+        }
+        if( op.acquires() ) I("memw");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        store_slot(out, d, d.slot_bytes);
         vars[op.dst] = d;
     }
 

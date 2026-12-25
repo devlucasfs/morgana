@@ -992,10 +992,10 @@ private:
         return coerce(r, e.type, target_ty);
     }
 
-    void emit_memcpy(const std::string& dst_ptr, const std::string& src_ptr, std::size_t bytes) {
+    void emit_memcpy(const std::string& dst_ptr, const std::string& src_ptr, std::size_t bytes, bool forced = false) {
         if( bytes == 0 ) return;
         emit_inst("call void @llvm.memcpy.p0.p0.i64(ptr " + dst_ptr + ", ptr " + src_ptr
-                  + ", i64 " + std::to_string(bytes) + ", i1 false)");
+                  + ", i64 " + std::to_string(bytes) + (forced ? ", i1 true)" : ", i1 false)"));
     }
 
     void call_common(const std::string& dst, const Ty& ret, const std::vector<Operand>& args,
@@ -1201,7 +1201,9 @@ public:
         std::string ret_str = (is_void(fn_ret) || fn_sret) ? "void" : abi_ty(fn_ret);
         // Without a libc the entry is where the kernel jumps, with %rsp aligned to 16 and not as
         // after a `call` (16 + 8): realign it, or the first movaps on the stack faults.
-        const std::string attrs = current == entrypoint && larch.arch == "x86_64" ? " alignstack(16)" : "";
+        // nobuiltin: a function of the program named `labs` or `puts` isn't the C one that opt knows.
+        const std::string attrs = std::string(" nobuiltin")
+                                + (current == entrypoint && larch.arch == "x86_64" ? " alignstack(16)" : "");
         fn_header = "define " + ret_str + " @" + llvm_ident(current) + "(" + pstr + ")" + attrs + " {\nentry:\n";
     }
 
@@ -1347,11 +1349,11 @@ public:
 
         Entry d = make_slot(op.type);
         if( is_tuple(op.type) ) {
-            emit_memcpy(d.ptr, p, d.slot_bytes);
+            emit_memcpy(d.ptr, p, d.slot_bytes, op.forced);
         } else {
             std::string lty = llvm_ty(op.type);
             std::string v = next_tmp();
-            emit_inst(v + " = load " + lty + ", ptr " + p + ", align " + std::to_string(align_of(op.type)));
+            emit_inst(v + (op.forced ? " = load volatile " : " = load ") + lty + ", ptr " + p + ", align " + std::to_string(align_of(op.type)));
             emit_inst("store " + lty + " " + v + ", ptr " + d.ptr + ", align " + std::to_string(align_of(op.type)));
         }
         vars[op.dst] = d;
@@ -1385,12 +1387,12 @@ public:
 
         if( is_tuple(op.type) && !op.value.literal ) {
             const Entry& s = var(op.value.text);
-            emit_memcpy(dst_p, s.ptr, size_of(op.type));
+            emit_memcpy(dst_p, s.ptr, size_of(op.type), op.forced);
             return;
         }
 
         std::string v = eval_operand(op.value, op.type);
-        emit_inst("store " + llvm_ty(op.type) + " " + v + ", ptr " + dst_p
+        emit_inst((op.forced ? "store volatile " : "store ") + llvm_ty(op.type) + " " + v + ", ptr " + dst_p
                   + ", align " + std::to_string(align_of(op.type)));
     }
 
@@ -1485,6 +1487,75 @@ public:
         }
         cons += std::string(a.clob) + ",~{memory}";
         return std::string(result ? "i64" : "void") + " asm sideeffect \"" + a.insn + "\", \"" + cons + "\"(" + list + ")";
+    }
+
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { emit_inst("fence " + op.order); return; }
+        if( op.op == "pause" ) {
+            const char* hint = larch.arch == "x86_64" ? "pause" : larch.arch == "aarch64" ? "yield" : "nop";
+            emit_inst(std::string("call void asm sideeffect \"") + hint + "\", \"\"()");
+            return;
+        }
+        const std::size_t n = size_of(op.type);
+        if( n > static_cast<std::size_t>(word) && larch.core && ! larch.linux_os() )
+            throw std::runtime_error("codegen: this core has no atomic operations of more than 32 bits");
+
+        const Ty type = make_ty(n == 1 ? morgana_type::mi8 : n == 2 ? morgana_type::mi16 : n == 4 ? morgana_type::mi32 : morgana_type::mi64);
+        const std::string it = "i" + std::to_string(n * 8), align = ", align " + std::to_string(n);
+        const std::string at = eval_operand(op.args[0], make_ty(morgana_type::mptr));
+        std::vector<std::string> v;
+        for( std::size_t k = 1; k < op.args.size(); k++ ) v.push_back(eval_operand(op.args[k], type));
+
+        if( op.op == "store" ) { emit_inst("store atomic " + it + " " + v[0] + ", ptr " + at + " " + op.order + align); return; }
+
+        std::string res = next_tmp();
+        if( op.op == "load" ) emit_inst(res + " = load atomic " + it + ", ptr " + at + " " + op.order + align);
+        else if( op.op == "cas" ) {
+            const std::string fails = op.order == "release" ? "monotonic" : op.order == "acq_rel" ? "acquire" : op.order;
+            emit_inst(res + " = cmpxchg ptr " + at + ", " + it + " " + v[0] + ", " + it + " " + v[1] + " " + op.order + " " + fails + align);
+            const std::string old = next_tmp();
+            emit_inst(old + " = extractvalue { " + it + ", i1 } " + res + ", 0");
+            res = old;
+        }
+        else emit_inst(res + " = atomicrmw " + (op.op == "swap" ? "xchg" : op.op) + " ptr " + at + ", " + it + " " + v[0] + " " + op.order + align);
+
+        if( op.dst.empty() ) return;
+        Entry d = make_slot(op.type);
+        emit_inst("store " + it + " " + res + ", ptr " + d.ptr + align);
+        vars[op.dst] = d;
+    }
+
+    // clone and exit, as in x86_64-linux and aarch64-linux
+    void thread_op(thread_op_t op) override {
+        const bool x86 = larch.arch == "x86_64";
+        if(! larch.linux_os() || (! x86 && larch.arch != "aarch64") ) { codegen_interface_methods::thread_op(op); return; }
+
+        std::string list;
+        for( std::size_t k = 0; k < op.args.size(); k++ )
+            list += (k ? ", i64 " : "i64 ") + eval_operand(op.args[k], make_ty(morgana_type::mi64));
+
+        if(! x86 && op.op == "start" ) list += ", i64 " + eval_operand(op.args[4], make_ty(morgana_type::mi64));
+
+        // an `asm` leaves the registers of its inputs as they were
+        if( op.op == "end" ) {
+            emit_inst(std::string("call void asm sideeffect \"") + (x86
+                ? "movl $$11, %eax\\0Asyscall\\0Axorl %edi, %edi\\0Amovl $$60, %eax\\0Asyscall\\0Aud2\", \"{rdi},{rsi},~{rax},~{rcx},~{r11},~{memory}"
+                : "mov x8, #215\\0Asvc #0\\0Amov x0, xzr\\0Amov x8, #93\\0Asvc #0\", \"{x0},{x1},~{x8},~{memory}") + "\"(" + list + ")");
+            return;
+        }
+        const std::string res = next_tmp();
+        emit_inst(res + " = call i64 asm sideeffect \"" + (x86
+            ? "movq %r8, -16(%rsi)\\0Amovq %r9, -8(%rsi)\\0Asubq $$16, %rsi\\0Amovq %rdx, %r10\\0A"
+              "movl $$56, %eax\\0Asyscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Axorl %ebp, %ebp\\0Apopq %rax\\0Apopq %rdi\\0A"
+              "call *%rax\\0Axorl %edi, %edi\\0Amovl $$60, %eax\\0Asyscall\\0A1: addq $$16, %rsi\", "
+              "\"={rax},{r8},{r9},{rsi},{rdi},{rdx},~{rcx},~{r10},~{r11},~{memory}"
+            : "stp x3, x5, [x1, #-16]!\\0Amov x8, #220\\0Asvc #0\\0Acbnz x0, 1f\\0A"
+              "mov x29, xzr\\0Amov x30, xzr\\0Aldp x1, x0, [sp], #16\\0Ablr x1\\0Amov x0, xzr\\0Amov x8, #93\\0Asvc #0\\0A1: add x1, x1, #16\", "
+              "\"={x0},{x3},{x5},{x1},0,{x2},{x4},~{x8},~{memory}") + "\"(" + list + ")");
+
+        Entry d = make_slot(make_ty(morgana_type::mi64));
+        emit_inst("store i64 " + res + ", ptr " + d.ptr + ", align 8");
+        vars[op.dst] = d;
     }
 
     void syscall_op(syscall_op_t op) override {

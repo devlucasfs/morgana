@@ -578,7 +578,7 @@ protected:
     }
 
     virtual void close_entry() {
-        I("mov", "x8", "#93");      // exit
+        I("mov", "x8", "#94");      // exit_group: the other threads end too
         I("svc", "#0");
     }
 
@@ -1402,6 +1402,7 @@ public:
 
         into = true;
         if( entry ) {
+            if( lse() == Lse::asks && uses_atomics() ) ask_lse();
             open_entry(frame);
         } else {
             I("stp", "x29", "x30", "[sp, #-16]!");
@@ -1694,6 +1695,146 @@ public:
         move_all(std::move(moves));
 
         system_call(parse_lit(op.number));
+
+        Entry d = make_result(make_ty(morgana_type::mi64));
+        put(0, d);
+        vars[op.dst] = d;
+    }
+
+    // ARMv8.1 does each operation in one instruction, and the first ARM64 don't have them.
+    enum class Lse { always, asks };
+    virtual Lse lse() const { return Lse::asks; }
+
+    // w<r> <- not zero if this processor has them. The entry of the program asked Linux.
+    virtual void has_lse(int r) {
+        I("adrp", xr(r), "__morgana_lse");
+        I("ldrb", wr(r), "[" + xr(r) + ", :lo12:__morgana_lse]");
+    }
+
+    bool uses_atomics() const {
+        for( const auto& it : prog->set )
+            if( auto* o = std::get_if<atomic_op_t>(&it); o && ! o->args.empty() && o->op != "load" && o->op != "store" ) return true;
+        return false;
+    }
+
+    // What the kernel leaves in the stack: argc, argv, 0, the environment, 0, and pairs that tell about the
+    // machine. The 16 is what the processor has, and its bit 8 these instructions. A library has no entry:
+    // it stays with 0, and with the loops, that work in all.
+    virtual void ask_lse() {
+        emit(".comm __morgana_lse, 1, 1\n.hidden __morgana_lse\n"
+             "ldr x9, [sp]\n"
+             "add x10, sp, #16\n"
+             "add x10, x10, x9, lsl #3\n"
+             ".LSEa: ldr x9, [x10], #8\n"
+             "cbnz x9, .LSEa\n"
+             ".LSEb: ldp x9, x11, [x10], #16\n"
+             "cbz x9, .LSEc\n"
+             "cmp x9, #16\n"
+             "b.ne .LSEb\n"
+             "ubfx x11, x11, #8, #1\n"
+             "adrp x9, __morgana_lse\n"
+             "strb w11, [x9, :lo12:__morgana_lse]\n"
+             ".LSEc:\n");
+    }
+
+    // The address in x0 and the values in x1 and x2. ldaxr / stlxr and ldar / stlr are in every ARM64,
+    // and among them they are seen in one order by all the cores. The `a` is who acquires, the `l` who
+    // releases, and the monotonic ones have none.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { I("dmb", op.order == "acquire" ? "ishld" : "ish"); return; }
+        if( op.op == "pause" ) { I("yield"); return; }
+
+        std::vector<Move> moves;
+        for( std::size_t k = 0; k < op.args.size(); k++ ) moves.push_back(move_of(static_cast<int>(k), op.args[k]));
+        move_all(std::move(moves));
+
+        const std::size_t n = size_of(op.type);
+        const std::string s = n == 1 ? "b" : n == 2 ? "h" : "";
+        auto r = [&](int k) { return n == 8 ? xr(k) : wr(k); };
+        const std::string label = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+
+        const std::string how = std::string(op.acquires() ? "a" : "") + (op.releases() ? "l" : "") + s;
+        const std::string ld = (op.acquires() ? "ldaxr" : "ldxr") + s, st = (op.releases() ? "stlxr" : "stxr") + s;
+
+        if( op.op == "store" )     { I((op.releases() ? "stlr" : "str") + s, r(1), "[x0]"); return; }
+        if( op.op == "load" ) {
+            I((op.acquires() ? "ldar" : "ldr") + s, r(3), "[x0]");
+            Entry d = make_result(op.type);
+            put(3, d);
+            vars[op.dst] = d;
+            return;
+        }
+
+        const bool asks = lse() == Lse::asks;
+        if( asks ) { has_lse(6); I("cbz", "w6", label + "o"); }
+        emit(".arch_extension lse\n");
+        if( op.op == "add" )       I("ldadd" + how, r(1), r(3), "[x0]");
+        else if( op.op == "sub" )  { I("neg", r(4), r(1)); I("ldadd" + how, r(4), r(3), "[x0]"); }
+        else if( op.op == "and" )  { I("mvn", r(4), r(1)); I("ldclr" + how, r(4), r(3), "[x0]"); }
+        else if( op.op == "or" )   I("ldset" + how, r(1), r(3), "[x0]");
+        else if( op.op == "xor" )  I("ldeor" + how, r(1), r(3), "[x0]");
+        else if( op.op == "swap" ) I("swp" + how, r(1), r(3), "[x0]");
+        else                       { I("mov", r(3), r(1)); I("cas" + how, r(3), r(2), "[x0]"); }
+        if( asks ) { I("b", label + "d"); put_label(label + "o"); }
+
+        if(! asks ) {}
+        else if( op.op == "cas" ) {
+            if( n < 4 ) I(n == 1 ? "uxtb" : "uxth", "w1", "w1");
+            put_label(label);
+            I(ld, r(3), "[x0]");
+            I("cmp", r(3), r(1));
+            I("b.ne", label + "e");
+            I(st, "w5", r(2), "[x0]");
+            I("cbnz", "w5", label);
+            put_label(label + "e");
+        } else {
+            put_label(label);
+            I(ld, r(3), "[x0]");
+            if( op.op != "swap" ) I(op.op == "or" ? "orr" : op.op == "xor" ? "eor" : op.op, r(4), r(3), r(1));
+            I(st, "w5", r(op.op == "swap" ? 1 : 4), "[x0]");
+            I("cbnz", "w5", label);
+        }
+        if( asks ) put_label(label + "d");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        put(3, d);
+        vars[op.dst] = d;
+    }
+
+    virtual bool linux_kernel() const { return true; }
+
+    // clone and exit go straight to the kernel. What the new thread needs is left in its stack: when it
+    // wakes up it has no frame, and none of this function's variables.
+    void thread_op(thread_op_t op) override {
+        if(! linux_kernel() ) { codegen_interface_methods::thread_op(op); return; }
+
+        std::vector<Move> moves;
+        if( op.op == "end" ) {
+            for( int k = 0; k < 2; k++ ) moves.push_back(move_of(k, op.args[static_cast<std::size_t>(k)]));
+            move_all(std::move(moves));
+            system_call(215);
+            I("mov", "x0", "xzr");
+            system_call(93);
+            return;
+        }
+        static const int ARG[5] = { 3, 4, 1, 0, 2 };            // function, argument, stack, flags, id
+        for( std::size_t k = 0; k < 5; k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::string old = ".LTH" + std::to_string(func) + "_" + std::to_string(pc);
+        I("stp", "x3", "x4", "[x1, #-16]!");
+        I("mov", "x4", "x2");
+        I("mov", "x3", "xzr");
+        system_call(220);
+        I("cbnz", "x0", old);
+        I("mov", "x29", "xzr");
+        I("mov", "x30", "xzr");
+        I("ldp", "x1", "x0", "[sp], #16");
+        I("blr", "x1");
+        I("mov", "x0", "xzr");
+        system_call(93);
+        put_label(old);
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(0, d);

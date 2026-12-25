@@ -88,6 +88,12 @@ public:
     virtual void call_indirect_op(call_indirect_op_t op) = 0;
     virtual void ret_op(ret_op_t op) = 0;
     virtual void syscall_op(syscall_op_t op) = 0;
+    virtual void atomic_op(atomic_op_t op) = 0;
+
+    /* only where the kernel is Linux */
+    virtual void thread_op(thread_op_t) {
+        throw std::runtime_error("codegen: `thread` only exists on Linux: declare the function of the system with `extern`");
+    }
 
     /* arithmetic and control flow */
     virtual void binary_op(binary_op_t op) = 0;

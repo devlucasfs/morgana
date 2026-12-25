@@ -109,6 +109,8 @@ protected:
 public:
     using x86_64_linux::x86_64_linux;
 
+    void thread_op(thread_op_t op) override { codegen_interface_methods::thread_op(op); }
+
     void syscall_op(syscall_op_t) override {
         throw std::runtime_error("codegen: there is no `syscall` on Windows ('" + current
                                  + "'): declare the function of the system with `extern`");

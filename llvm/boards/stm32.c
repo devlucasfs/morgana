@@ -1,6 +1,6 @@
 // Board support of the STM32 for Carla's programs (llvm@stm32f103, @stm32f205, @stm32f405): vector
 // table, reset (copies .data, zeroes .bss, turns the FPU on), USART1 on PA9 at 115200 8N1 (the clock
-// of reset: HSI) for write(), and a bump allocator from the end of .bss for alloc() (zeroed memory,
+// of reset: HSI) for write(), the clock and the time, and a bump allocator from the end of .bss for alloc() (zeroed memory,
 // as mmap's: the stdlib counts on it, and the RAM of a real chip wakes up with garbage).
 // Built to IR by gen.sh with -DF1 or -DF2F4, -DUART=<base>, -DBRR=<divisor> and maybe -DFPU.
 #include "mem.h"
@@ -71,10 +71,55 @@ __attribute__((noreturn)) void __carla_reset(void) {
 
 __attribute__((noreturn)) void __carla_fault(void) { __carla_halt(); }
 
+// Time, for the HAL of the stdlib. SysTick interrupts each ms once __carla_board_clock() ran.
+static volatile u32 __carla_board_ms;
+static u32 __carla_board_per_us;
+
+void __carla_tick(void) { __carla_board_ms++; }
+
+u32 __carla_board_millis(void) { return __carla_board_ms; }
+
+u32 __carla_board_micros(void) {
+    u32 ms, left;
+    do { ms = __carla_board_ms; left = REG(0xE000E018); } while( ms != __carla_board_ms );
+    return ms * 1000u + (REG(0xE000E014) - left) / __carla_board_per_us;
+}
+
+// The fastest clock, the UART with its speed again, and SysTick. Gives the Hz of the core. The F1: 72 MHz
+// from the crystal of 8 MHz, or 64 from the internal oscillator when there's no crystal.
+u32 __carla_board_clock(void) {
+    u32 mhz;
+#if defined(F1)
+    u32 cfgr = (4u << 8) | (2u << 14) | (7u << 18), wait;           // APB1 / 2, ADC / 6, PLL x 9
+    mhz = 72;
+    REG(0x40022000) = 0x12;                                         // FLASH_ACR: prefetch, 2 waits
+    REG(0x40021000) |= 1u << 16;                                    // RCC_CR: HSEON
+    for( wait = 0; !(REG(0x40021000) & (1u << 17)) && wait < 40000u; wait++ ) {}
+    if( REG(0x40021000) & (1u << 17) ) cfgr |= 1u << 16;            // the PLL comes from the HSE
+    else { mhz = 64; cfgr = (cfgr & ~(15u << 18)) | (14u << 18); }  // HSI / 2 x 16
+    REG(0x40021004) = cfgr;
+    REG(0x40021000) |= 1u << 24;                                    // PLLON
+    for( wait = 0; !(REG(0x40021000) & (1u << 25)) && wait < 40000u; wait++ ) {}
+    if( REG(0x40021000) & (1u << 25) ) {
+        REG(0x40021004) = cfgr | 2u;
+        for( wait = 0; (REG(0x40021004) & 12u) != 8u && wait < 40000u; wait++ ) {}
+        while( !(REG(UART) & (1u << 6)) ) {}                        // what is being sent ends first
+        REG(UART + 0x08) = (mhz * 1000000u + 57600u) / 115200u;
+    } else mhz = 8;
+#else
+    mhz = 16;
+#endif
+    __carla_board_per_us = mhz;
+    REG(0xE000E014) = mhz * 1000u - 1u;                             // SYST_RVR
+    REG(0xE000E018) = 0;
+    REG(0xE000E010) = 7;                                            // the core's clock, interrupt, on
+    return mhz * 1000000u;
+}
+
 // The first 16 entries (the core's): the stack, reset, and the faults.
 __attribute__((section(".isr_vector"), used))
 void (*const __carla_vectors[16])(void) = {
     (void (*)(void))&_estack, __carla_reset,
     __carla_fault, __carla_fault, __carla_fault, __carla_fault, __carla_fault, 0, 0, 0, 0,
-    __carla_fault, __carla_fault, 0, __carla_fault, __carla_fault,
+    __carla_fault, __carla_fault, 0, __carla_fault, __carla_tick,
 };

@@ -13,8 +13,10 @@ inline const char* board_ir(const std::string& chip) {
 @_edata = external dso_local global i32, align 4
 @_sbss = external dso_local global i32, align 4
 @__carla_exit_code = dso_local global i32 0, align 4
+@__carla_board_ms = internal global i32 0, align 4
+@__carla_board_per_us = internal unnamed_addr global i32 0, align 4
 @_estack = external dso_local global i32, align 4
-@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_fault], section ".isr_vector", align 4
+@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_tick], section ".isr_vector", align 4
 @llvm.compiler.used = appending global [1 x ptr] [ptr @__carla_vectors], section "llvm.metadata"
 
 define weak dso_local ptr @memcpy(ptr noundef %0, ptr noundef %1, i32 noundef %2) local_unnamed_addr nounwind optsize "no-builtins" {
@@ -316,6 +318,123 @@ define dso_local void @__carla_fault() noreturn nounwind optsize "no-builtins" {
   tail call void @__carla_halt()
   unreachable
 }
+
+define dso_local void @__carla_tick() nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  %2 = add i32 %1, 1
+  store volatile i32 %2, ptr @__carla_board_ms, align 4
+  ret void
+}
+
+define dso_local i32 @__carla_board_millis() local_unnamed_addr nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  ret i32 %1
+}
+
+define dso_local i32 @__carla_board_micros() local_unnamed_addr nounwind optsize "no-builtins" {
+  br label %1
+
+1:                                                ; preds = %1, %0
+  %2 = load volatile i32, ptr @__carla_board_ms, align 4
+  %3 = load volatile i32, ptr inttoptr (i32 -536813544 to ptr), align 8
+  %4 = load volatile i32, ptr @__carla_board_ms, align 4
+  %5 = icmp eq i32 %2, %4
+  br i1 %5, label %6, label %1
+
+6:                                                ; preds = %1
+  %7 = mul i32 %2, 1000
+  %8 = load volatile i32, ptr inttoptr (i32 -536813548 to ptr), align 4
+  %9 = sub i32 %8, %3
+  %10 = load i32, ptr @__carla_board_per_us, align 4
+  %11 = udiv i32 %9, %10
+  %12 = add i32 %11, %7
+  ret i32 %12
+}
+
+define dso_local range(i32 8000000, 72000001) i32 @__carla_board_clock() local_unnamed_addr nounwind optsize "no-builtins" {
+  store volatile i32 18, ptr inttoptr (i32 1073881088 to ptr), align 8192
+  %1 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %2 = or i32 %1, 65536
+  store volatile i32 %2, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  br label %3
+
+3:                                                ; preds = %3, %0
+  %4 = phi i32 [ 0, %0 ], [ %10, %3 ]
+  %5 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %6 = and i32 %5, 131072
+  %7 = icmp eq i32 %6, 0
+  %8 = icmp samesign ult i32 %4, 40000
+  %9 = select i1 %7, i1 %8, i1 false
+  %10 = add nuw nsw i32 %4, 1
+  br i1 %9, label %3, label %11
+
+11:                                               ; preds = %3
+  %12 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %13 = and i32 %12, 131072
+  %14 = icmp eq i32 %13, 0
+  %15 = select i1 %14, i32 3703808, i32 1934336
+  store volatile i32 %15, ptr inttoptr (i32 1073876996 to ptr), align 4
+  %16 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %17 = or i32 %16, 16777216
+  store volatile i32 %17, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  br label %18
+
+18:                                               ; preds = %18, %11
+  %19 = phi i32 [ 0, %11 ], [ %25, %18 ]
+  %20 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %21 = and i32 %20, 33554432
+  %22 = icmp eq i32 %21, 0
+  %23 = icmp samesign ult i32 %19, 40000
+  %24 = select i1 %22, i1 %23, i1 false
+  %25 = add nuw nsw i32 %19, 1
+  br i1 %24, label %18, label %26
+
+26:                                               ; preds = %18
+  %27 = select i1 %14, i32 64, i32 72
+  %28 = load volatile i32, ptr inttoptr (i32 1073876992 to ptr), align 4096
+  %29 = and i32 %28, 33554432
+  %30 = icmp eq i32 %29, 0
+  br i1 %30, label %49, label %31
+
+31:                                               ; preds = %26
+  %32 = or disjoint i32 %15, 2
+  store volatile i32 %32, ptr inttoptr (i32 1073876996 to ptr), align 4
+  br label %33
+
+33:                                               ; preds = %33, %31
+  %34 = phi i32 [ 0, %31 ], [ %40, %33 ]
+  %35 = load volatile i32, ptr inttoptr (i32 1073876996 to ptr), align 4
+  %36 = and i32 %35, 12
+  %37 = icmp ne i32 %36, 8
+  %38 = icmp samesign ult i32 %34, 40000
+  %39 = select i1 %37, i1 %38, i1 false
+  %40 = add nuw nsw i32 %34, 1
+  br i1 %39, label %33, label %41
+
+41:                                               ; preds = %33, %41
+  %42 = load volatile i32, ptr inttoptr (i32 1073821696 to ptr), align 2048
+  %43 = and i32 %42, 64
+  %44 = icmp eq i32 %43, 0
+  br i1 %44, label %41, label %45
+
+45:                                               ; preds = %41
+  %46 = mul nuw nsw i32 %27, 1000000
+  %47 = add nuw nsw i32 %46, 57344
+  %48 = udiv i32 %47, 115200
+  store volatile i32 %48, ptr inttoptr (i32 1073821704 to ptr), align 8
+  br label %49
+
+49:                                               ; preds = %26, %45
+  %50 = phi i32 [ %27, %45 ], [ 8, %26 ]
+  store i32 %50, ptr @__carla_board_per_us, align 4
+  %51 = mul nuw nsw i32 %50, 1000
+  %52 = add nsw i32 %51, -1
+  store volatile i32 %52, ptr inttoptr (i32 -536813548 to ptr), align 4
+  store volatile i32 0, ptr inttoptr (i32 -536813544 to ptr), align 8
+  store volatile i32 7, ptr inttoptr (i32 -536813552 to ptr), align 16
+  %53 = mul nuw nsw i32 %50, 1000000
+  ret i32 %53
+}
 )IR";
     if( chip == "stm32f205" ) return R"IR(
 @__carla_board_brk = internal unnamed_addr global ptr null, align 4
@@ -326,8 +445,9 @@ define dso_local void @__carla_fault() noreturn nounwind optsize "no-builtins" {
 @_edata = external dso_local global i32, align 4
 @_sbss = external dso_local global i32, align 4
 @__carla_exit_code = dso_local global i32 0, align 4
+@__carla_board_ms = internal global i32 0, align 4
 @_estack = external dso_local global i32, align 4
-@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_fault], section ".isr_vector", align 4
+@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_tick], section ".isr_vector", align 4
 @llvm.compiler.used = appending global [1 x ptr] [ptr @__carla_vectors], section "llvm.metadata"
 
 define weak dso_local ptr @memcpy(ptr noundef %0, ptr noundef %1, i32 noundef %2) local_unnamed_addr nounwind optsize "no-builtins" {
@@ -636,6 +756,44 @@ define dso_local void @__carla_fault() noreturn nounwind optsize "no-builtins" {
   tail call void @__carla_halt()
   unreachable
 }
+
+define dso_local void @__carla_tick() nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  %2 = add i32 %1, 1
+  store volatile i32 %2, ptr @__carla_board_ms, align 4
+  ret void
+}
+
+define dso_local i32 @__carla_board_millis() local_unnamed_addr nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  ret i32 %1
+}
+
+define dso_local i32 @__carla_board_micros() local_unnamed_addr nounwind optsize "no-builtins" {
+  br label %1
+
+1:                                                ; preds = %1, %0
+  %2 = load volatile i32, ptr @__carla_board_ms, align 4
+  %3 = load volatile i32, ptr inttoptr (i32 -536813544 to ptr), align 8
+  %4 = load volatile i32, ptr @__carla_board_ms, align 4
+  %5 = icmp eq i32 %2, %4
+  br i1 %5, label %6, label %1
+
+6:                                                ; preds = %1
+  %7 = mul i32 %2, 1000
+  %8 = load volatile i32, ptr inttoptr (i32 -536813548 to ptr), align 4
+  %9 = sub i32 %8, %3
+  %10 = lshr i32 %9, 4
+  %11 = add i32 %10, %7
+  ret i32 %11
+}
+
+define dso_local noundef i32 @__carla_board_clock() local_unnamed_addr nounwind optsize "no-builtins" {
+  store volatile i32 15999, ptr inttoptr (i32 -536813548 to ptr), align 4
+  store volatile i32 0, ptr inttoptr (i32 -536813544 to ptr), align 8
+  store volatile i32 7, ptr inttoptr (i32 -536813552 to ptr), align 16
+  ret i32 16000000
+}
 )IR";
     if( chip == "stm32f405" ) return R"IR(
 @__carla_board_brk = internal unnamed_addr global ptr null, align 4
@@ -646,8 +804,9 @@ define dso_local void @__carla_fault() noreturn nounwind optsize "no-builtins" {
 @_edata = external dso_local global i32, align 4
 @_sbss = external dso_local global i32, align 4
 @__carla_exit_code = dso_local global i32 0, align 4
+@__carla_board_ms = internal global i32 0, align 4
 @_estack = external dso_local global i32, align 4
-@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_fault], section ".isr_vector", align 4
+@__carla_vectors = dso_local constant [16 x ptr] [ptr @_estack, ptr @__carla_reset, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr null, ptr null, ptr null, ptr @__carla_fault, ptr @__carla_fault, ptr null, ptr @__carla_fault, ptr @__carla_tick], section ".isr_vector", align 4
 @llvm.compiler.used = appending global [1 x ptr] [ptr @__carla_vectors], section "llvm.metadata"
 
 define weak dso_local ptr @memcpy(ptr noundef %0, ptr noundef %1, i32 noundef %2) local_unnamed_addr nounwind optsize "no-builtins" {
@@ -959,6 +1118,44 @@ define internal fastcc void @__carla_board_uart() unnamed_addr nounwind optsize 
 define dso_local void @__carla_fault() noreturn nounwind optsize "no-builtins" {
   tail call void @__carla_halt()
   unreachable
+}
+
+define dso_local void @__carla_tick() nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  %2 = add i32 %1, 1
+  store volatile i32 %2, ptr @__carla_board_ms, align 4
+  ret void
+}
+
+define dso_local i32 @__carla_board_millis() local_unnamed_addr nounwind optsize "no-builtins" {
+  %1 = load volatile i32, ptr @__carla_board_ms, align 4
+  ret i32 %1
+}
+
+define dso_local i32 @__carla_board_micros() local_unnamed_addr nounwind optsize "no-builtins" {
+  br label %1
+
+1:                                                ; preds = %1, %0
+  %2 = load volatile i32, ptr @__carla_board_ms, align 4
+  %3 = load volatile i32, ptr inttoptr (i32 -536813544 to ptr), align 8
+  %4 = load volatile i32, ptr @__carla_board_ms, align 4
+  %5 = icmp eq i32 %2, %4
+  br i1 %5, label %6, label %1
+
+6:                                                ; preds = %1
+  %7 = mul i32 %2, 1000
+  %8 = load volatile i32, ptr inttoptr (i32 -536813548 to ptr), align 4
+  %9 = sub i32 %8, %3
+  %10 = lshr i32 %9, 4
+  %11 = add i32 %10, %7
+  ret i32 %11
+}
+
+define dso_local noundef i32 @__carla_board_clock() local_unnamed_addr nounwind optsize "no-builtins" {
+  store volatile i32 15999, ptr inttoptr (i32 -536813548 to ptr), align 4
+  store volatile i32 0, ptr inttoptr (i32 -536813544 to ptr), align 8
+  store volatile i32 7, ptr inttoptr (i32 -536813552 to ptr), align 16
+  ret i32 16000000
 }
 )IR";
     if( chip == "esp32c3" ) return R"IR(

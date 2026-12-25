@@ -27,6 +27,56 @@ Morgana is a clean and compact IR language originally built to replace LLVM in t
 But nothing stops you from using it in your own compiler or VM.
 It was designed to be simple enough to generate, powerful enough to optimize, and low-level enough to map cleanly to native assembly.
 
+## Atomic operations
+
+Every extensor makes them inline, and they are sequentially consistent if they say no order. The type is an integer or a `ptr`; the result is what was there before.
+
+```
+old = atomic add i64 p, 1        # also: sub, and, or, xor, swap
+old = atomic cas i32 p, a, b     # stores b if there was a: it did it if old is a
+v   = atomic load u8 p
+atomic store ptr p, v
+atomic fence
+atomic pause                     # inside of a loop that waits
+```
+
+x86_64 and ARM64 take 8 to 64 bits, `xtensa_lx7` 32, and `avr_atmega328p` (with the interrupts off) up to 64, or 32 in `cas`. With `llvm`, the cores of 32 bits go up to 32. Nothing is moved, joined or removed across one of them.
+
+Each one is a single instruction where the processor has it:
+
+| Extensor | |
+|---|---|
+| x86_64 | `lock xadd`, `xchg`, `lock cmpxchg`; when the result isn't read, `lock add`, `sub`, `and`, `or`, `xor`. `and`, `or` and `xor` with a result are a loop of `lock cmpxchg` |
+| aarch64 | ARMv8.1: `ldaddal`, `ldclral`, `ldsetal`, `ldeoral`, `swpal`, `casal`. The older ones have no such instruction: `ldaxr` / `stlxr` in a loop. macOS always has them; the others ask when the program starts, and a shared library of Linux or Android uses the loop |
+| avr_atmega328p | one bit of the registers 0x20 to 0x3F, when the result isn't read: `sbi` or `cbi`. The rest, with the interrupts off, isn't for registers that the hardware changes |
+| xtensa_lx7 | a loop of `s32c1i` |
+| llvm | what LLVM chooses |
+
+### Orders
+
+The order goes after the operation: `old = atomic add monotonic i64 p, 1`, `atomic store release ptr p, v`, `atomic fence acquire`.
+
+| | |
+|---|---|
+| `monotonic` | only this value is atomic: nothing is said about the rest of the memory. Not for `fence` |
+| `acquire` | what comes after it stays after it. Not for `store` |
+| `release` | what comes before it stays before it. Not for `load` |
+| `acq_rel` | the two. Not for `load` nor `store` |
+| `seq_cst` | the two, and all the threads see all of these in one order. It is the default |
+
+A `cas` that doesn't store has only the part of the load. On x86_64 only `store` and `fence` change (`mov` and nothing, in place of `xchg` and `mfence`); on ARM64 the `a` and the `l` of the instructions; on `xtensa_lx7` the `memw` before and after; on `avr_atmega328p`, with one core, nothing.
+
+`id = thread start f, arg, stack_top, flags, id_address` and `thread end stack, size` are `clone` and `munmap` + `exit` on Linux: the parts of a thread that can't be a syscall, because the stack changes in the middle. In the other systems, declare the function with `extern`.
+
+### Volatile
+
+```
+v = volatile deref u8 p          # read every time that it's written, and in this order
+volatile storep u8 p, v
+```
+
+For registers that the hardware changes and for memory that an interrupt changes. It says nothing about other cores: that is `atomic`. A value bigger than a register of the machine takes more than one access.
+
 ## Morgana Extensors
 
 What is extensors?

@@ -29,6 +29,16 @@ class aarch64_windows : public aarch64_linux {
     std::string rdata;      // strings of the current function
 
 protected:
+    bool linux_kernel() const override { return false; }
+
+    // In the page that Windows shares with every program, the table that IsProcessorFeaturePresent reads:
+    // the byte 34 is PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE. A DLL can look too.
+    void ask_lse() override {}
+    void has_lse(int r) override {
+        load_imm(r, 0x7FFE0000 + 0x274 + 34);
+        I("ldrb", wr(r), "[" + xr(r) + "]");
+    }
+
     void open_symbol(const std::string& name) override {
         const char* id = c(name);
         emit(".text\n"

@@ -29,6 +29,9 @@ class aarch64_darwin : public aarch64_linux {
     std::string cdata;      // strings of the current function
 
 protected:
+    bool linux_kernel() const override { return false; }
+    Lse lse() const override { return Lse::always; }            // since the M1
+
     std::string sym(const std::string& name) const override { return "_" + name; }
 
     void open_symbol(const std::string& name) override {
