@@ -810,10 +810,10 @@ public:
     using codegen_interface_methods::codegen_interface_methods;
 
     // The passes of src/codegen/passes.hpp. No `vsum`: the AVR has no vectors (and no 64-bit
-    // sums of its own). `select` is a short jump.
+    // sums of its own). `select` is a short jump. There are 32 KiB of flash: what copies code has a small limit.
     void program(Ins& ins) override {
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
-                                    ir_passes::Options{ .vector_sums = false, .selects = true });
+                                    ir_passes::Options{ .vector_sums = false, .selects = true, .counts = true, .answers = true, .powers = true, .word = 2, .unfold = 32, .recursion = 40 });
         prog = &ins;
     }
 
@@ -846,6 +846,20 @@ public:
         vars[op.dst] = d;
     }
 
+    // made by the optimizer: value + (a < b), with no sign. The comparison leaves the answer in the carry
+    void count_op(count_op_t op) override {
+        load_operand_bytes(22, 2, op.value);
+        load_operand_bytes(18, 2, op.a);
+        load_operand_bytes(20, 2, op.b);
+        I("cp",  "r18", "r20");
+        I("cpc", "r19", "r21");
+        I("adc", "r22", "r1");
+        I("adc", "r23", "r1");
+        Entry d = make_result(op.type);
+        store_regs(d, 22, 2, false);
+        vars[op.dst] = d;
+    }
+
     void prologue(prologue_t prologue) override {
         stack_sz = 0;
         current  = prologue.identifier;
@@ -863,7 +877,17 @@ public:
         by_slot.assign(plan.slots.size(), {});
         branch_done = static_cast<std::size_t>(-1);
         pushed_pairs.clear();
-        if( current != entrypoint ) pushed_pairs = plan.used_saved;
+        if( current != entrypoint ) {
+            pushed_pairs = plan.used_saved;
+            bool routines = false;                              // they get a number of 8 bytes in r10..r17, that are the caller's
+            for( std::size_t k = pc; k < last && ! routines; k++ )
+                if( auto* b = std::get_if<struct binary_op>(&prog->set[k]) )
+                    routines = ! is_tuple(b->operand) && size_of(b->operand) > 4
+                            && (is_float_op(b->op) || b->op == "mul" || b->op == "sdiv" || b->op == "udiv" || b->op == "srem" || b->op == "urem");
+            if( routines )
+                for( int r : { 10, 12, 14, 16 } )
+                    if(! std::count(pushed_pairs.begin(), pushed_pairs.end(), r) ) pushed_pairs.push_back(r);
+        }
 
         const char *id = c(current);
         const std::string f = std::to_string(func);
@@ -1480,6 +1504,98 @@ public:
         vars[op.dst] = d;
     }
 
+    // r18.. shifted by a number that is known: the bytes first, and then the bits that are left
+    void shift_by(std::size_t by, std::size_t N, const std::string& o) {
+        const std::size_t bytes = by / 8, bits = by % 8;
+        const bool left = o == "shl";
+        if( bytes && o == "sar" ) { I("mov", "r26", rk(18, N - 1)); I("lsl", "r26"); I("sbc", "r26", "r26"); }
+        if( bytes ) for( std::size_t k = 0; k < N; k++ ) {
+            const std::size_t to = left ? N - 1 - k : k;
+            const bool kept = left ? to >= bytes : to + bytes < N;
+            if( kept )             I("mov", rk(18, to), rk(18, left ? to - bytes : to + bytes));
+            else if( o == "sar" )  I("mov", rk(18, to), "r26");
+            else                   I("ldi", rk(18, to), "0");
+        }
+        const std::size_t first = left ? bytes : 0, end = left ? N : N - bytes;     // the bytes with something in them
+        auto once = [&] {
+            if( left ) for( std::size_t k = first; k < end; k++ ) I(k == first ? "lsl" : "rol", rk(18, k));
+            else       for( std::size_t k = end; k-- > first; )   I(k == end - 1 ? (o == "sar" ? "asr" : "lsr") : "ror", rk(18, k));
+        };
+        if( bits * (end - first) <= 14 ) { for( std::size_t k = 0; k < bits; k++ ) once(); return; }
+        const std::string top = new_label();
+        I("ldi", "r26", num(static_cast<long long>(bits)));
+        L(top);
+        once();
+        I("dec", "r26");
+        I("brne", top);
+    }
+
+    // r25:r24 = r25:r24 / d, with no sign: the high word of a product, 2^(16 + s) / d + 1 of 16 or 17 bits. It was
+    // compared with the division for every d and every number. Changes r18..r23, r26
+    void divide_by(unsigned d) {
+        int s = 0;
+        while( (2u << s) <= d ) s++;
+        std::uint64_t p = 1ULL << (16 + s), m = p / d + 1;
+        const bool longer = m * d - p > (1ULL << s);
+        if( longer ) { s++; p <<= 1; m = p / d + 1; }
+        I("ldi", "r22", num(static_cast<long long>(m & 0xFF)));
+        I("ldi", "r23", num(static_cast<long long>(m >> 8 & 0xFF)));
+        I("ldi", "r26", "0");
+        I("mul", "r24", "r22");
+        I("mov", "r19", "r1");
+        I("mul", "r25", "r23");
+        I("movw", "r20", "r0");
+        for( const char* pair : { "r25 r22", "r24 r23" } ) {
+            I("mul", std::string(pair, 3), std::string(pair + 4));
+            I("add", "r19", "r0");
+            I("adc", "r20", "r1");
+            I("adc", "r21", "r26");
+        }
+        I("clr", "r1");
+        int shift = s;
+        if( longer ) {                                          // the bit 16: ((x - t) / 2 + t) >> (s - 1)
+            I("sub", "r24", "r20"); I("sbc", "r25", "r21");
+            I("lsr", "r25");        I("ror", "r24");
+            I("add", "r24", "r20"); I("adc", "r25", "r21");
+            shift = s - 1;
+        }
+        else I("movw", "r24", "r20");
+        if( shift >= 8 ) { I("mov", "r24", "r25"); I("ldi", "r25", "0"); shift -= 8; }
+        for( int k = 0; k < shift; k++ ) { I("lsr", "r25"); I("ror", "r24"); }
+    }
+
+    // x / d and x % d for an integer of 16 bits: with a sign, the number without it, that is put back
+    void divide_known(const std::string& o, const Operand& x, unsigned d, const Entry& to, bool rsg) {
+        const bool sign = o[0] == 's', rest = o[1] == 'r';
+        load_operand_bytes(24, 2, x);
+        const std::string plus = new_label(), done = new_label();
+        if( sign ) {
+            I("mov", "r27", "r25");                             // its highest bit is the sign
+            I("sbrs", "r25", "7");
+            I("rjmp", plus);
+            I("com", "r25"); I("neg", "r24"); I("sbci", "r25", "0xFF");
+            L(plus);
+        }
+        if( rest ) I("movw", "r30", "r24");
+        divide_by(d);
+        if( rest ) {                                            // r31:r30 - q * d
+            I("ldi", "r22", num(static_cast<long long>(d & 0xFF)));
+            I("ldi", "r23", num(static_cast<long long>(d >> 8)));
+            I("mul", "r24", "r22"); I("sub", "r30", "r0"); I("sbc", "r31", "r1");
+            I("mul", "r25", "r22"); I("sub", "r31", "r0");
+            if( d >> 8 ) { I("mul", "r24", "r23"); I("sub", "r31", "r0"); }
+            I("clr", "r1");
+            I("movw", "r24", "r30");
+        }
+        if( sign ) {
+            I("sbrs", "r27", "7");
+            I("rjmp", done);
+            I("com", "r25"); I("neg", "r24"); I("sbci", "r25", "0xFF");
+            L(done);
+        }
+        store_regs(to, 24, 2, rsg);
+    }
+
     void binary_op(binary_op_t op) override {
         if( is_float_op(op.op) ) { float_op(op); return; }
         const std::string& o = op.op;
@@ -1493,6 +1609,12 @@ public:
 
         if( o == "shl" || o == "shr" || o == "sar" ) {
             load_operand_bytes(18, N, op.a);
+            if( const long long by = op.b.literal ? parse_lit(op.b.text) : 0; by > 0 && by < static_cast<long long>(8 * N) ) {
+                shift_by(static_cast<std::size_t>(by), N, o);
+                store_regs(d, 18, N, rsg);
+                vars[op.dst] = d;
+                return;
+            }
             load_operand_bytes(26, 1, op.b);                 // shift count
 
             const std::string top = new_label(), end = new_label();
@@ -1528,6 +1650,13 @@ public:
                 vars[op.dst] = d;
                 return;
             }
+
+            if( o != "mul" && N == 2 && op.b.literal && ! op.a.literal )
+                if( const long long by = parse_lit(op.b.text); by > 2 && by < (o[0] == 's' ? 32768 : 65536) && (by & (by - 1)) ) {
+                    divide_known(o, op.a, static_cast<unsigned>(by), d, rsg);
+                    vars[op.dst] = d;
+                    return;
+                }
 
             const int ab = M == 4 ? 22 : 24;
             const int bb = M == 4 ? 18 : 22;
@@ -1623,6 +1752,17 @@ public:
             };
 
             for( std::size_t k = 0; k < N; k++ ) {
+                if( kind == LIT ) {                              // r18.. take a constant
+                    const std::string a = rk(18, k);
+                    const long long v = lit >> (8 * k) & 0xFF, minus = -static_cast<unsigned long long>(lit) >> (8 * k) & 0xFF;
+                    if( o == "add" )      { I(k ? "sbci" : "subi", a, num(minus)); continue; }
+                    else if( o == "sub" ) { I(k ? "sbci" : "subi", a, num(v)); continue; }
+                    else if( o == "and" ) { if( v != 0xFF ) I("andi", a, num(v)); continue; }
+                    else if( o == "or" )  { if( v ) I("ori", a, num(v)); continue; }
+                    else if( o == "xor" && (v == 0 || v == 0xFF) ) { if( v ) I("com", a); continue; }
+                    else if( cmp && k == 0 ) { I("cpi", a, num(v)); continue; }
+                    else if( cmp && v == 0 ) { I("cpc", a, "r1"); continue; }
+                }
                 const std::string s = src(k);
                 const std::string a = rk(18, k);
 

@@ -17,7 +17,8 @@
  *   - arguments: rcx, rdx, r8, r9, then the stack, above 32 bytes ("home") that the caller
  *     always reserves for the callee. Each function reserves the biggest area its calls need
  *     once, at the bottom of its frame, so rsp doesn't move in the middle of the body;
- *   - rsi, rdi and xmm6..xmm15 belong to the caller. The last ones are never used;
+ *   - rsi, rdi and xmm6..xmm15 belong to the caller: a function that changes them gives them back
+ *     as they were. The upper half of ymm6..ymm15 belongs to nobody;
  *   - a float argument takes the place of an integer one: the third argument is in r8 or in xmm2;
  *   - the stack is committed one page at a time: big frames touch every page (grow_stack);
  *   - no PLT / GOT: the linker makes the jump to the dll;
@@ -29,6 +30,7 @@
  */
 class x86_64_windows : public x86_64_linux {
     std::string rdata;      // strings of the current function
+    std::string far_code;   // and what almost never runs (see `arrange`)
 
 protected:
     const Abi& abi() const override {
@@ -39,8 +41,9 @@ protected:
                 { RBX, RSI, RDI, R12, R13, R14, R15 },
                 { RCX, RDX, R8, R9 },
                 { XMM + 4, XMM + 5 },
+                { XMM + 6, XMM + 7, XMM + 8, XMM + 9, XMM + 10, XMM + 11, XMM + 12, XMM + 13, XMM + 14, XMM + 15 },
             },
-            32, R10, 2, 4, true,
+            32, R10, 2, 4, true, 16, 6,
         };
         return win64;
     }
@@ -61,9 +64,25 @@ protected:
 
     // `.pushsection` only exists for ELF: the strings wait for the end of the function
     void close_symbol(const std::string&) override {
+        emit("%s", c(far_code));
+        far_code.clear();
         if(! rdata.empty() ) emit(".section .rdata,\"dr\"\n%s", c(rdata));
         rdata.clear();
         emit("\n");
+    }
+
+    // `.text 1` isn't in every assembler for PE/COFF: what is there goes after the function
+    std::string arrange(std::string body) override {
+        const std::string away = ".text 1\n", back = ".text 0\n";
+        std::string text;
+        for( std::size_t from = 0; ; ) {
+            const std::size_t at = body.find(away, from);
+            text.append(body, from, at == std::string::npos ? at : at - from);
+            if( at == std::string::npos ) return text;
+            const std::size_t end = body.find(back, at);
+            far_code.append(body, at + away.size(), end - at - away.size());
+            from = end + back.size();
+        }
     }
 
     void string_data(int id, const std::string& bytes) override {
@@ -92,7 +111,7 @@ protected:
     void open_entry() override { open_body(); }
 
     void close_entry() override {
-        const std::string body = close_body();
+        const std::string body = arrange(close_body());
         into = true;
         emit("xorl %%ebp, %%ebp\n"
              "andq $-16, %%rsp\n"

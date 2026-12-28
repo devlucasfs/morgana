@@ -68,6 +68,10 @@ struct Options {
     bool selects     = true;    // select_values: the backend has `select_op`
     bool counts      = false;   // count_tests: the backend has `count_op`
     bool lanes       = false;   // turn_lanes: the backend has `vlanes_op`
+    bool answers     = false;   // answered_tests
+    bool powers      = false;   // shift_divisions: the backend divides by 8 as by any other number
+    std::size_t word        = 8;    // bytes of a register: count_tests and unfold_loops look for loops over these
+    std::size_t unfold      = 0;    // unfold_loops: instructions that a loop of a few turns can become
     std::size_t recursion   = 0;    // unfold_recursion: instructions it can add to a function
     std::size_t vector_maps = 0;    // map_vectors: the backend has `vmap_op`, with this many registers to lose
 };
@@ -1122,20 +1126,20 @@ Code select_values(Code in, Size size_of, bool pairs, const std::string& round =
 //     n = n + (a < b)   ->   one instruction after the comparison: the carry
 // ─────────────────────────────────────────────────────────────
 template<class Size>
-void count_tests(Code& in, Size size_of) {
+void count_tests(Code& in, Size size_of, std::size_t word) {
     Shape s(in, false);
     auto once = [&](const std::string& n) { return s.plain(n) && s.defs[n].size() == 1 && s.uses[n].size() == 1 && ! s.allocs.count(n); };
     for( std::size_t i = 0; i < in.size(); i++ ) {
         auto* sum = std::get_if<binary_op>(&in[i]);
-        if(! sum || sum->op != "add" || size_of(sum->operand) != 8 || is_float(sum->operand) ) continue;
+        if(! sum || sum->op != "add" || size_of(sum->operand) != word || size_of(sum->result) != word || is_float(sum->operand) ) continue;
         for( const bool second : { true, false } ) {
             const Operand& test = second ? sum->b : sum->a;
             if( test.literal || ! once(s.root(test.text)) ) continue;
             const auto* c = std::get_if<cast_op>(&in[s.defs[s.root(test.text)][0]]);
-            if(! c || size_of(c->from) != 1 || size_of(c->to) != 8 || is_float(c->to) || ! once(s.root(c->src)) ) continue;
+            if(! c || size_of(c->from) != 1 || size_of(c->to) != word || is_float(c->to) || ! once(s.root(c->src)) ) continue;
             const std::size_t at = s.defs[s.root(c->src)][0];
             const auto* cmp = std::get_if<binary_op>(&in[at]);
-            if(! cmp || size_of(cmp->operand) != 8 || is_float(cmp->operand) || (cmp->op != "ult" && cmp->op != "ugt") || at > i ) continue;
+            if(! cmp || size_of(cmp->operand) != word || is_float(cmp->operand) || (cmp->op != "ult" && cmp->op != "ugt") || at > i ) continue;
             bool same = true;                                   // is what it compares still there?
             for( const Operand* o : { &cmp->a, &cmp->b } ) {
                 if( o->literal ) continue;
@@ -1659,6 +1663,58 @@ inline bool remove_dead(Code& in) {
         changed |= again;
     }
     return changed;
+}
+
+// ─────────────────────────────────────────────────────────────
+//     x / 8   ->   x >> 3          x % 8   ->   x & 7
+//
+// With a sign, a negative number has to go up to 0: 7 is added to it first. `x % 8 == 0` doesn't care about the sign.
+// ─────────────────────────────────────────────────────────────
+template<class Size>
+Code shift_divisions(Code in, Size size_of) {
+    Shape s(in, false);
+    std::unordered_map<std::size_t, Code> before;
+    std::unordered_set<std::size_t> gone;
+    int n = 0;
+    auto number = [](long long v) { return Operand{ std::to_string(v), true }; };
+    for( std::size_t k = 0; k < in.size(); k++ ) {
+        auto* b = std::get_if<binary_op>(&in[k]);
+        long long v = 0;
+        if(! b || b->a.literal || ! decimal(b->b, v) || v < 1 || (v & (v - 1)) || ! scalar(b->operand) || size_of(b->operand) > 8 || size_of(b->result) != size_of(b->operand) ) continue;
+        const std::string o = b->op;
+        const bool sign = o == "sdiv" || o == "srem", rest = o == "urem" || o == "srem";
+        if(! sign && ! rest && o != "udiv" ) continue;
+        const long long bits = 8 * static_cast<long long>(size_of(b->operand));
+        long long shift = 0;
+        while( (1LL << shift) < v ) shift++;
+        if( v == 1 || shift > bits - 2 ) continue;
+        if(! sign ) {
+            b->op = rest ? "and" : "shr";
+            b->b  = number(rest ? v - 1 : shift);
+            continue;
+        }
+        bool only_zero = rest && s.plain(b->dst) && ! s.uses[b->dst].empty();
+        if( only_zero ) for( std::size_t u : s.uses[b->dst] ) {
+            if( std::holds_alternative<load_op>(in[u]) ) continue;
+            auto* t = std::get_if<binary_op>(&in[u]);
+            long long zero = 1;
+            only_zero &= t && (t->op == "eq" || t->op == "ne") && ! t->a.literal && decimal(t->b, zero) && zero == 0;
+        }
+        if( only_zero ) { b->op = "and"; b->b = number(v - 1); continue; }
+
+        const std::string tag = "_half" + std::to_string(n++);
+        const Ty t = b->operand;
+        auto name = [&](const char* x) { return Operand{ x + tag, false }; };
+        auto& out = before[k];
+        if( shift > 1 ) out.push_back(binary_op{ "sign" + tag, "sar", t, t, b->a, number(bits - 1) });
+        out.push_back(binary_op{ "add" + tag, "shr", t, t, shift > 1 ? name("sign") : b->a, number(bits - shift) });
+        out.push_back(binary_op{ "up" + tag, "add", t, t, b->a, name("add") });
+        if(! rest ) { out.push_back(binary_op{ b->dst, "sar", t, b->result, name("up"), number(shift) }); gone.insert(k); continue; }
+        out.push_back(binary_op{ "low" + tag, "and", t, t, name("up"), number(v - 1) });
+        out.push_back(binary_op{ b->dst, "sub", t, b->result, name("low"), name("add") });
+        gone.insert(k);
+    }
+    return before.empty() ? in : rebuild(in, before, gone);
 }
 
 // `x % 10` in the same block as `x / 10` is x - (x / 10) * 10: share_values does the division once.
@@ -4700,8 +4756,9 @@ Code delay_work(Code in, Size size_of) {
 // jumps of its own, that the processor learns on their own, and addresses that are known.
 // ─────────────────────────────────────────────────────────────
 template<class Size>
-bool unfold_loops(Code& in, Size size_of, int times) {
-    constexpr std::size_t max_turns = 8, max_ops = 160, max_slow_ops = 800, max_function = 1600;
+bool unfold_loops(Code& in, Size size_of, int times, std::size_t word, std::size_t max_ops) {
+    constexpr std::size_t max_turns = 8, max_function = 1600;
+    const std::size_t max_slow_ops = max_ops * 5;
     Shape s(in);
     if( in.size() > max_function ) return false;
 
@@ -4714,10 +4771,10 @@ bool unfold_loops(Code& in, Size size_of, int times) {
         long long bound = 0, value = 0, c = 0;
         if(! test || ! leave || leave->nonzero || leave->cond != test->dst || s.uses[test->dst].size() != 1 || test->a.literal
             || (test->op != "ult" && test->op != "ule" && test->op != "slt" && test->op != "sle")
-            || size_of(test->operand) != 8 || ! decimal(test->b, bound) ) continue;
+            || size_of(test->operand) != word || ! decimal(test->b, bound) || (word < 4 && bound > 16000) ) continue;
         const std::string i = s.root(test->a.text);
         auto type = s.allocs.find(i);
-        if( type == s.allocs.end() || ! s.plain(i) || ! scalar(type->second) || is_float(type->second) || size_of(type->second) != 8 ) continue;
+        if( type == s.allocs.end() || ! s.plain(i) || ! scalar(type->second) || is_float(type->second) || size_of(type->second) != word ) continue;
 
         if( auto to = s.labels.find(leave->target); to == s.labels.end() || (to->second >= l.first && to->second <= l.last) ) continue;
 
@@ -4738,8 +4795,8 @@ bool unfold_loops(Code& in, Size size_of, int times) {
         auto def = s.defs.find(s.root(st->value.text));
         if( def == s.defs.end() || def->second.size() != 1 || def->second[0] < l.first || def->second[0] > step_at ) continue;
         auto* next = std::get_if<binary_op>(&in[def->second[0]]);
-        if(! next || next->op != "add" || size_of(next->operand) != 8 || size_of(next->result) != 8
-            || next->a.literal || s.root(next->a.text) != i || ! decimal(next->b, c) || c < 1 ) continue;
+        if(! next || next->op != "add" || size_of(next->operand) != word || size_of(next->result) != word
+            || next->a.literal || s.root(next->a.text) != i || ! decimal(next->b, c) || c < 1 || (word < 4 && c > 16000) ) continue;
         for( std::size_t u : s.reads[i] ) if( u > l.first && u <= l.last ) ok &= u < step_at;
         for( std::size_t k = step_at; k < l.last; k++ ) ok &= ! label_in(in[k]);
 
@@ -5522,6 +5579,38 @@ void answered_tests(Code& in, Size size_of) {
     }
 }
 
+// A block that only a loop of unreachable code jumps to isn't reached either, and what it reads may have been dropped
+// already. The names stay (code below can use them), but not those of something that is gone.
+inline bool drop_unreachable(Code& in) {
+    std::unordered_map<std::string, std::size_t> labels;
+    for( std::size_t k = 0; k < in.size(); k++ ) if( auto* l = std::get_if<label_op>(&in[k]) ) labels[l->name] = k;
+    std::vector<char> reached(in.size(), 0);
+    std::vector<std::size_t> todo{ 0 };
+    while(! todo.empty() ) {
+        std::size_t k = todo.back();
+        todo.pop_back();
+        for( ; k < in.size() && ! reached[k]; k++ ) {
+            reached[k] = 1;
+            if( auto* to = label_in(in[k]) ) if( auto l = labels.find(*to); l != labels.end() ) todo.push_back(l->second);
+            if( std::holds_alternative<br_op>(in[k]) || std::holds_alternative<ret_op>(in[k]) ) break;
+        }
+    }
+    bool changed = false;
+    std::unordered_set<std::string> gone;
+    for( std::size_t k = 0; k < in.size(); k++ ) {
+        if( reached[k] || std::holds_alternative<epilogue>(in[k]) || std::holds_alternative<alloc_op>(in[k]) || std::holds_alternative<std::monostate>(in[k]) ) continue;
+        const std::string* from = nullptr;
+        if( auto* l = std::get_if<load_op>(&in[k]) )        from = &l->src;
+        else if( auto* m = std::get_if<move_op>(&in[k]) )   from = &m->src;
+        else if( auto* p = std::get_if<ptr_to_op>(&in[k]) ) from = p->function ? nullptr : &p->target;
+        if( from && ! gone.count(*from) ) continue;
+        each_name(in[k], [&](std::string& d) { gone.insert(d); }, [](std::string&) {});
+        in[k] = std::monostate{};
+        changed = true;
+    }
+    return changed;
+}
+
 template<class Size>
 Code optimize_function(Code code, const std::string& entrypoint, Size size_of, const Options& opt = { true, true }) {
     for( const auto& i : code ) if( physical(i) ) return code;
@@ -5535,10 +5624,11 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     };
     code = tail_recursion(std::move(code), entrypoint);
     simplify();
+    if( opt.powers ) { code = shift_divisions(std::move(code), size_of); simplify(); }
     code = unfold_recursion(std::move(code), entrypoint, opt);
     simplify();
     if( opt.counts ) { code = skip_zeros(std::move(code), size_of); simplify(); }
-    if( opt.unrolls ) for( int k = 0; k < 24 && unfold_loops(code, size_of, k); k++ ) simplify();
+    if( opt.unfold ) for( int k = 0; k < 24 && unfold_loops(code, size_of, k, opt.word, opt.unfold); k++ ) simplify();
     if( opt.unrolls ) {                                         // the vectors compare places by name
         code = share_values(std::move(code));
         simplify();
@@ -5566,7 +5656,7 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
         remove_dead(code);
         code = select_values(std::move(code), size_of, opt.pairs, "in_");       // an `if` that had one inside
         remove_dead(code);
-        if( opt.counts ) { count_tests(code, size_of); remove_dead(code); }
+        if( opt.counts ) { count_tests(code, size_of, opt.word); remove_dead(code); }
     }
     if( opt.pairs ) code = delay_work(std::move(code), size_of);
     code = rotate_loops(std::move(code));
@@ -5577,7 +5667,8 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     remove_dead(code);
     if( opt.casts ) drop_casts(code, size_of);
     if( opt.pairs ) code = pair_divisions(std::move(code), size_of);
-    if( opt.counts ) { answered_tests(code, size_of); remove_dead(code); }
+    if( opt.answers ) { answered_tests(code, size_of); remove_dead(code); }
+    if( drop_unreachable(code) ) remove_dead(code);
     return code;
 }
 

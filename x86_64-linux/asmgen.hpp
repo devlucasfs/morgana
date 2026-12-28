@@ -108,6 +108,7 @@ protected:
         std::size_t         fargs;          // floats are passed in xmm0..
         bool                positional;     // argument k is in register k of its kind, counting both kinds
         std::size_t         vmap_registers = 0;     // how many xmm a vectorized loop can lose: with 0 there are none
+        int                 saved_xmm = 16;         // the first xmm that a function has to give back as it was
     };
 
     virtual const Abi& abi() const {
@@ -435,6 +436,7 @@ protected:
         emit(".text 1\n%s:\n", c(l));
         into = true;
     }
+    virtual std::string arrange(std::string body) { return body; }      // the whole code of a function, before it's written
     virtual void warm(const std::string& back) {
         I("jmp", back);
         into = false;
@@ -1048,7 +1050,7 @@ protected:
         if( uses_multiply && ! wrote_multiply ) { emit(".text%s\n", x86_wide::multiply); wrote_multiply = true; }
         if( uses_avx2 && ! wrote_avx2 ) {
             // .LVcpu: 0 if nobody asked yet, 1 if there is AVX2 (and the system saves its registers), 2 if not
-            emit(".pushsection .data\n.LVcpu: .byte 0\n.popsection\n.text\n.p2align 4\n.LVdetect:\n");
+            emit(".data\n.LVcpu: .byte 0\n.text\n.p2align 4\n.LVdetect:\n");
             into = true;
             for( const char* r : { "%rax", "%rbx", "%rcx", "%rdx" } ) I("pushq", r);
             I("movb", "$2", ".LVcpu(%rip)");
@@ -1360,7 +1362,7 @@ public:
 
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
                                     ir_passes::Options{ .casts = true, .unrolls = true, .vector_sums = true, .vector_scans = abi().vmap_registers > 0,
-                                                        .pairs = abi().vmap_registers > 0, .selects = true, .counts = abi().vmap_registers > 0, .lanes = abi().vmap_registers > 0, .recursion = 100,
+                                                        .pairs = abi().vmap_registers > 0, .selects = true, .counts = abi().vmap_registers > 0, .lanes = abi().vmap_registers > 0, .answers = true, .unfold = 160, .recursion = 100,
                                                         .vector_maps = abi().vmap_registers });
         prog = &ins;
     }
@@ -1506,7 +1508,7 @@ public:
         auto fits = [&](const std::vector<Ty>& types) {
             std::size_t ints = 0, floats = 0;
             for( const auto& t : types ) { if(! simple(t) || is_void(t) ) return false; (is_float(t) ? floats : ints)++; }
-            return ints <= abi().args.size() && floats <= abi().fargs;
+            return abi().positional ? ints + floats <= abi().args.size() : ints <= abi().args.size() && floats <= abi().fargs;
         };
         if(! simple(pro.ret) || ! fits(pro.params) ) return false;
         for( std::size_t k = fn_first + 1; k < last; k++ ) {
@@ -1541,10 +1543,12 @@ public:
         for( const auto& p : prologue.params ) float_params += is_float(p);
         for( std::size_t k = pc; k < last; k++ )
             leaf &= ! std::holds_alternative<struct call_op>(prog->set[k]) && ! std::holds_alternative<struct call_indirect_op>(prog->set[k]);
-        if( leaf && float_params <= 3 )                         // nothing else arrives in them, or leaves
-            for( int x = 7; x >= 3; x-- ) pools.floats.push_back(XMM + x);
+        if( leaf && float_params <= 3 && (! abi().positional || prologue.params.size() <= 3) )      // nothing else arrives in them, or leaves
+            for( int x = 7; x >= 3; x-- ) if(! std::count(pools.floats.begin(), pools.floats.end(), XMM + x) && x < abi().saved_xmm ) pools.floats.push_back(XMM + x);
+        lose_registers(pools, last);
         plan = regalloc::Pass(prog->set, pc, last, pools).run(
             [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); });
+        plan.used_saved.insert(plan.used_saved.end(), lost.begin(), lost.end());
         by_slot.assign(plan.slots.size(), {});
         saved_at.clear();
         answered = { 1, 0 };
@@ -1618,17 +1622,57 @@ public:
         }
     }
 
+    // Where the function has to give back rsi, rdi and xmm6.. as they were: the loops of vectors use all of them, so there
+    // they are registers that a call loses, and saved once.
+    std::vector<int> lost;
+    void lose_registers(regalloc::Pools& pools, std::size_t last) {
+        lost.clear();
+        if( abi().saved_xmm > 15 ) return;
+        bool vectors = false;
+        for( std::size_t k = fn_first; k < last; k++ )
+            vectors |= std::holds_alternative<struct vmap_op>(prog->set[k]) || std::holds_alternative<struct vlanes_op>(prog->set[k]);
+        if(! vectors ) return;
+        for( int r : { RSI, RDI } ) {
+            pools.saved.erase(std::remove(pools.saved.begin(), pools.saved.end(), r), pools.saved.end());
+            pools.volatile_.push_back(r);
+            lost.push_back(r);
+        }
+        pools.floats.insert(pools.floats.end(), pools.saved_floats.begin(), pools.saved_floats.end());
+        pools.saved_floats.clear();
+    }
+
+    // of those that belong to the caller, which ones does this code change?
+    std::vector<int> changed_xmm(const std::string& body) const {
+        std::vector<int> out;
+        for( int x = abi().saved_xmm; x < 16; x++ ) {
+            bool used = false;
+            for( const char* kind : { "%xmm", "%ymm" } ) {
+                const std::string name = kind + std::to_string(x);
+                for( std::size_t at = 0; ! used && (at = body.find(name, at)) != std::string::npos; at += name.size() )
+                    used = at + name.size() == body.size() || ! std::isdigit(static_cast<unsigned char>(body[at + name.size()]));
+            }
+            if( used ) out.push_back(x);
+        }
+        return out;
+    }
+
     // Writes the function around its body, with the cheapest prologue that works.
     void finish_frame() {
         std::string body = close_body();
+        const std::vector<int> xmms = changed_xmm(body);
+        body = arrange(std::move(body));
+        long xmm_at = 0;                                        // the lowest of them: from rbp, or from rsp without a frame
 
         const auto& saved = plan.used_saved;
         const bool frame = ! rbp_is_free && body.find("%rbp") != std::string::npos;
         const bool calls = body.find("\tcall ") != std::string::npos;
-        std::size_t pad = frame || ! calls ? 0
-                        : out_area + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        const std::size_t room = 16 * xmms.size();
+        std::size_t pad = frame || (! calls && ! room) ? 0
+                        : out_area + room + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        if( frame && room ) xmm_at = -alloca_bytes(room, 16);
+        else xmm_at = static_cast<long>(out_area);
         if( rbp_is_free && body.find("(%FRAME)") != std::string::npos ) {
-            pad = align_up(stack_sz, 16) + (saved.size() % 2 == 0 ? 8 : 0);
+            pad = align_up(stack_sz, 16) + out_area + room + (saved.size() % 2 == 0 ? 8 : 0);
             std::string text;
             std::size_t from = 0;
             for( std::size_t at; (at = body.find("(%FRAME)", from)) != std::string::npos; from = at + 8 ) {
@@ -1640,6 +1684,7 @@ public:
             body = text + body.substr(from);
         }
         auto reg = [&](std::size_t k) { return rn(static_cast<R>(saved[k]), 8); };
+        auto keep = [&](std::size_t k) { return std::to_string(xmm_at + 16 * static_cast<long>(k)) + (frame ? "(%rbp)" : "(%rsp)"); };
 
         into = true;
         if( frame ) {
@@ -1651,10 +1696,11 @@ public:
             for( std::size_t k = 0; k < saved.size(); k++ ) I("pushq", reg(k));
             if( pad ) grow_stack(pad);
         }
+        for( std::size_t k = 0; k < xmms.size(); k++ ) I("movups", xn(xmms[k]), keep(k));
 
         // without a frame, returning from the middle is as short as jumping to the end
         std::string leave;
-        if(! frame && saved.size() <= 3 ) {
+        if(! frame && xmms.empty() && saved.size() <= 3 ) {
             if( pad ) leave += "\taddq " + imm(static_cast<long long>(pad)) + ", %rsp\n";
             for( std::size_t k = saved.size(); k-- > 0; ) leave += "\tpopq " + reg(k) + "\n";
             leave += "\tret\n";
@@ -1672,6 +1718,7 @@ public:
         into = false;
         emit(".LFE%d:\n", func);
         into = true;
+        for( std::size_t k = 0; k < xmms.size(); k++ ) I("movups", keep(k), xn(xmms[k]));
 
         if( frame ) {
             for( std::size_t k = 0; k < saved.size(); k++ ) I("movq", mem(saved_at[k]), reg(k));

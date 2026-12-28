@@ -120,6 +120,7 @@ protected:
         std::size_t         fargs;          // floats are passed in xmm0..
         bool                positional;     // argument k is in register k of its kind, counting both kinds
         std::size_t         vmap_registers = 0;     // how many xmm a vectorized loop can lose: with 0 there are none
+        int                 saved_xmm = 16;         // the first xmm that a function has to give back as it was
     };
 
     virtual const Abi& abi() const {
@@ -447,6 +448,7 @@ protected:
         emit(".text 1\n%s:\n", c(l));
         into = true;
     }
+    virtual std::string arrange(std::string body) { return body; }      // the whole code of a function, before it's written
     virtual void warm(const std::string& back) {
         I("jmp", back);
         into = false;
@@ -1060,7 +1062,7 @@ protected:
         if( uses_multiply && ! wrote_multiply ) { emit(".text%s\n", x86_wide::multiply); wrote_multiply = true; }
         if( uses_avx2 && ! wrote_avx2 ) {
             // .LVcpu: 0 if nobody asked yet, 1 if there is AVX2 (and the system saves its registers), 2 if not
-            emit(".pushsection .data\n.LVcpu: .byte 0\n.popsection\n.text\n.p2align 4\n.LVdetect:\n");
+            emit(".data\n.LVcpu: .byte 0\n.text\n.p2align 4\n.LVdetect:\n");
             into = true;
             for( const char* r : { "%rax", "%rbx", "%rcx", "%rdx" } ) I("pushq", r);
             I("movb", "$2", ".LVcpu(%rip)");
@@ -1372,7 +1374,7 @@ public:
 
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
                                     ir_passes::Options{ .casts = true, .unrolls = true, .vector_sums = true, .vector_scans = abi().vmap_registers > 0,
-                                                        .pairs = abi().vmap_registers > 0, .selects = true, .counts = abi().vmap_registers > 0, .lanes = abi().vmap_registers > 0, .recursion = 100,
+                                                        .pairs = abi().vmap_registers > 0, .selects = true, .counts = abi().vmap_registers > 0, .lanes = abi().vmap_registers > 0, .answers = true, .unfold = 160, .recursion = 100,
                                                         .vector_maps = abi().vmap_registers });
         prog = &ins;
     }
@@ -1518,7 +1520,7 @@ public:
         auto fits = [&](const std::vector<Ty>& types) {
             std::size_t ints = 0, floats = 0;
             for( const auto& t : types ) { if(! simple(t) || is_void(t) ) return false; (is_float(t) ? floats : ints)++; }
-            return ints <= abi().args.size() && floats <= abi().fargs;
+            return abi().positional ? ints + floats <= abi().args.size() : ints <= abi().args.size() && floats <= abi().fargs;
         };
         if(! simple(pro.ret) || ! fits(pro.params) ) return false;
         for( std::size_t k = fn_first + 1; k < last; k++ ) {
@@ -1553,10 +1555,12 @@ public:
         for( const auto& p : prologue.params ) float_params += is_float(p);
         for( std::size_t k = pc; k < last; k++ )
             leaf &= ! std::holds_alternative<struct call_op>(prog->set[k]) && ! std::holds_alternative<struct call_indirect_op>(prog->set[k]);
-        if( leaf && float_params <= 3 )                         // nothing else arrives in them, or leaves
-            for( int x = 7; x >= 3; x-- ) pools.floats.push_back(XMM + x);
+        if( leaf && float_params <= 3 && (! abi().positional || prologue.params.size() <= 3) )      // nothing else arrives in them, or leaves
+            for( int x = 7; x >= 3; x-- ) if(! std::count(pools.floats.begin(), pools.floats.end(), XMM + x) && x < abi().saved_xmm ) pools.floats.push_back(XMM + x);
+        lose_registers(pools, last);
         plan = regalloc::Pass(prog->set, pc, last, pools).run(
             [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); });
+        plan.used_saved.insert(plan.used_saved.end(), lost.begin(), lost.end());
         by_slot.assign(plan.slots.size(), {});
         saved_at.clear();
         answered = { 1, 0 };
@@ -1630,17 +1634,57 @@ public:
         }
     }
 
+    // Where the function has to give back rsi, rdi and xmm6.. as they were: the loops of vectors use all of them, so there
+    // they are registers that a call loses, and saved once.
+    std::vector<int> lost;
+    void lose_registers(regalloc::Pools& pools, std::size_t last) {
+        lost.clear();
+        if( abi().saved_xmm > 15 ) return;
+        bool vectors = false;
+        for( std::size_t k = fn_first; k < last; k++ )
+            vectors |= std::holds_alternative<struct vmap_op>(prog->set[k]) || std::holds_alternative<struct vlanes_op>(prog->set[k]);
+        if(! vectors ) return;
+        for( int r : { RSI, RDI } ) {
+            pools.saved.erase(std::remove(pools.saved.begin(), pools.saved.end(), r), pools.saved.end());
+            pools.volatile_.push_back(r);
+            lost.push_back(r);
+        }
+        pools.floats.insert(pools.floats.end(), pools.saved_floats.begin(), pools.saved_floats.end());
+        pools.saved_floats.clear();
+    }
+
+    // of those that belong to the caller, which ones does this code change?
+    std::vector<int> changed_xmm(const std::string& body) const {
+        std::vector<int> out;
+        for( int x = abi().saved_xmm; x < 16; x++ ) {
+            bool used = false;
+            for( const char* kind : { "%xmm", "%ymm" } ) {
+                const std::string name = kind + std::to_string(x);
+                for( std::size_t at = 0; ! used && (at = body.find(name, at)) != std::string::npos; at += name.size() )
+                    used = at + name.size() == body.size() || ! std::isdigit(static_cast<unsigned char>(body[at + name.size()]));
+            }
+            if( used ) out.push_back(x);
+        }
+        return out;
+    }
+
     // Writes the function around its body, with the cheapest prologue that works.
     void finish_frame() {
         std::string body = close_body();
+        const std::vector<int> xmms = changed_xmm(body);
+        body = arrange(std::move(body));
+        long xmm_at = 0;                                        // the lowest of them: from rbp, or from rsp without a frame
 
         const auto& saved = plan.used_saved;
         const bool frame = ! rbp_is_free && body.find("%rbp") != std::string::npos;
         const bool calls = body.find("\tcall ") != std::string::npos;
-        std::size_t pad = frame || ! calls ? 0
-                        : out_area + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        const std::size_t room = 16 * xmms.size();
+        std::size_t pad = frame || (! calls && ! room) ? 0
+                        : out_area + room + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        if( frame && room ) xmm_at = -alloca_bytes(room, 16);
+        else xmm_at = static_cast<long>(out_area);
         if( rbp_is_free && body.find("(%FRAME)") != std::string::npos ) {
-            pad = align_up(stack_sz, 16) + (saved.size() % 2 == 0 ? 8 : 0);
+            pad = align_up(stack_sz, 16) + out_area + room + (saved.size() % 2 == 0 ? 8 : 0);
             std::string text;
             std::size_t from = 0;
             for( std::size_t at; (at = body.find("(%FRAME)", from)) != std::string::npos; from = at + 8 ) {
@@ -1652,6 +1696,7 @@ public:
             body = text + body.substr(from);
         }
         auto reg = [&](std::size_t k) { return rn(static_cast<R>(saved[k]), 8); };
+        auto keep = [&](std::size_t k) { return std::to_string(xmm_at + 16 * static_cast<long>(k)) + (frame ? "(%rbp)" : "(%rsp)"); };
 
         into = true;
         if( frame ) {
@@ -1663,10 +1708,11 @@ public:
             for( std::size_t k = 0; k < saved.size(); k++ ) I("pushq", reg(k));
             if( pad ) grow_stack(pad);
         }
+        for( std::size_t k = 0; k < xmms.size(); k++ ) I("movups", xn(xmms[k]), keep(k));
 
         // without a frame, returning from the middle is as short as jumping to the end
         std::string leave;
-        if(! frame && saved.size() <= 3 ) {
+        if(! frame && xmms.empty() && saved.size() <= 3 ) {
             if( pad ) leave += "\taddq " + imm(static_cast<long long>(pad)) + ", %rsp\n";
             for( std::size_t k = saved.size(); k-- > 0; ) leave += "\tpopq " + reg(k) + "\n";
             leave += "\tret\n";
@@ -1684,6 +1730,7 @@ public:
         into = false;
         emit(".LFE%d:\n", func);
         into = true;
+        for( std::size_t k = 0; k < xmms.size(); k++ ) I("movups", keep(k), xn(xmms[k]));
 
         if( frame ) {
             for( std::size_t k = 0; k < saved.size(); k++ ) I("movq", mem(saved_at[k]), reg(k));
@@ -3619,7 +3666,8 @@ private:
  *   - arguments: rcx, rdx, r8, r9, then the stack, above 32 bytes ("home") that the caller
  *     always reserves for the callee. Each function reserves the biggest area its calls need
  *     once, at the bottom of its frame, so rsp doesn't move in the middle of the body;
- *   - rsi, rdi and xmm6..xmm15 belong to the caller. The last ones are never used;
+ *   - rsi, rdi and xmm6..xmm15 belong to the caller: a function that changes them gives them back
+ *     as they were. The upper half of ymm6..ymm15 belongs to nobody;
  *   - a float argument takes the place of an integer one: the third argument is in r8 or in xmm2;
  *   - the stack is committed one page at a time: big frames touch every page (grow_stack);
  *   - no PLT / GOT: the linker makes the jump to the dll;
@@ -3631,6 +3679,7 @@ private:
  */
 class x86_64_windows : public x86_64_linux {
     std::string rdata;      // strings of the current function
+    std::string far_code;   // and what almost never runs (see `arrange`)
 
 protected:
     const Abi& abi() const override {
@@ -3641,8 +3690,9 @@ protected:
                 { RBX, RSI, RDI, R12, R13, R14, R15 },
                 { RCX, RDX, R8, R9 },
                 { XMM + 4, XMM + 5 },
+                { XMM + 6, XMM + 7, XMM + 8, XMM + 9, XMM + 10, XMM + 11, XMM + 12, XMM + 13, XMM + 14, XMM + 15 },
             },
-            32, R10, 2, 4, true,
+            32, R10, 2, 4, true, 16, 6,
         };
         return win64;
     }
@@ -3663,9 +3713,25 @@ protected:
 
     // `.pushsection` only exists for ELF: the strings wait for the end of the function
     void close_symbol(const std::string&) override {
+        emit("%s", c(far_code));
+        far_code.clear();
         if(! rdata.empty() ) emit(".section .rdata,\"dr\"\n%s", c(rdata));
         rdata.clear();
         emit("\n");
+    }
+
+    // `.text 1` isn't in every assembler for PE/COFF: what is there goes after the function
+    std::string arrange(std::string body) override {
+        const std::string away = ".text 1\n", back = ".text 0\n";
+        std::string text;
+        for( std::size_t from = 0; ; ) {
+            const std::size_t at = body.find(away, from);
+            text.append(body, from, at == std::string::npos ? at : at - from);
+            if( at == std::string::npos ) return text;
+            const std::size_t end = body.find(back, at);
+            far_code.append(body, at + away.size(), end - at - away.size());
+            from = end + back.size();
+        }
     }
 
     void string_data(int id, const std::string& bytes) override {
@@ -3694,7 +3760,7 @@ protected:
     void open_entry() override { open_body(); }
 
     void close_entry() override {
-        const std::string body = close_body();
+        const std::string body = arrange(close_body());
         into = true;
         emit("xorl %%ebp, %%ebp\n"
              "andq $-16, %%rsp\n"
@@ -7272,10 +7338,10 @@ public:
     using codegen_interface_methods::codegen_interface_methods;
 
     // The passes of src/codegen/passes.hpp. No `vsum`: the AVR has no vectors (and no 64-bit
-    // sums of its own). `select` is a short jump.
+    // sums of its own). `select` is a short jump. There are 32 KiB of flash: what copies code has a small limit.
     void program(Ins& ins) override {
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
-                                    ir_passes::Options{ .vector_sums = false, .selects = true });
+                                    ir_passes::Options{ .vector_sums = false, .selects = true, .counts = true, .answers = true, .powers = true, .word = 2, .unfold = 32, .recursion = 40 });
         prog = &ins;
     }
 
@@ -7308,6 +7374,20 @@ public:
         vars[op.dst] = d;
     }
 
+    // made by the optimizer: value + (a < b), with no sign. The comparison leaves the answer in the carry
+    void count_op(count_op_t op) override {
+        load_operand_bytes(22, 2, op.value);
+        load_operand_bytes(18, 2, op.a);
+        load_operand_bytes(20, 2, op.b);
+        I("cp",  "r18", "r20");
+        I("cpc", "r19", "r21");
+        I("adc", "r22", "r1");
+        I("adc", "r23", "r1");
+        Entry d = make_result(op.type);
+        store_regs(d, 22, 2, false);
+        vars[op.dst] = d;
+    }
+
     void prologue(prologue_t prologue) override {
         stack_sz = 0;
         current  = prologue.identifier;
@@ -7325,7 +7405,17 @@ public:
         by_slot.assign(plan.slots.size(), {});
         branch_done = static_cast<std::size_t>(-1);
         pushed_pairs.clear();
-        if( current != entrypoint ) pushed_pairs = plan.used_saved;
+        if( current != entrypoint ) {
+            pushed_pairs = plan.used_saved;
+            bool routines = false;                              // they get a number of 8 bytes in r10..r17, that are the caller's
+            for( std::size_t k = pc; k < last && ! routines; k++ )
+                if( auto* b = std::get_if<struct binary_op>(&prog->set[k]) )
+                    routines = ! is_tuple(b->operand) && size_of(b->operand) > 4
+                            && (is_float_op(b->op) || b->op == "mul" || b->op == "sdiv" || b->op == "udiv" || b->op == "srem" || b->op == "urem");
+            if( routines )
+                for( int r : { 10, 12, 14, 16 } )
+                    if(! std::count(pushed_pairs.begin(), pushed_pairs.end(), r) ) pushed_pairs.push_back(r);
+        }
 
         const char *id = c(current);
         const std::string f = std::to_string(func);
@@ -7942,6 +8032,98 @@ public:
         vars[op.dst] = d;
     }
 
+    // r18.. shifted by a number that is known: the bytes first, and then the bits that are left
+    void shift_by(std::size_t by, std::size_t N, const std::string& o) {
+        const std::size_t bytes = by / 8, bits = by % 8;
+        const bool left = o == "shl";
+        if( bytes && o == "sar" ) { I("mov", "r26", rk(18, N - 1)); I("lsl", "r26"); I("sbc", "r26", "r26"); }
+        if( bytes ) for( std::size_t k = 0; k < N; k++ ) {
+            const std::size_t to = left ? N - 1 - k : k;
+            const bool kept = left ? to >= bytes : to + bytes < N;
+            if( kept )             I("mov", rk(18, to), rk(18, left ? to - bytes : to + bytes));
+            else if( o == "sar" )  I("mov", rk(18, to), "r26");
+            else                   I("ldi", rk(18, to), "0");
+        }
+        const std::size_t first = left ? bytes : 0, end = left ? N : N - bytes;     // the bytes with something in them
+        auto once = [&] {
+            if( left ) for( std::size_t k = first; k < end; k++ ) I(k == first ? "lsl" : "rol", rk(18, k));
+            else       for( std::size_t k = end; k-- > first; )   I(k == end - 1 ? (o == "sar" ? "asr" : "lsr") : "ror", rk(18, k));
+        };
+        if( bits * (end - first) <= 14 ) { for( std::size_t k = 0; k < bits; k++ ) once(); return; }
+        const std::string top = new_label();
+        I("ldi", "r26", num(static_cast<long long>(bits)));
+        L(top);
+        once();
+        I("dec", "r26");
+        I("brne", top);
+    }
+
+    // r25:r24 = r25:r24 / d, with no sign: the high word of a product, 2^(16 + s) / d + 1 of 16 or 17 bits. It was
+    // compared with the division for every d and every number. Changes r18..r23, r26
+    void divide_by(unsigned d) {
+        int s = 0;
+        while( (2u << s) <= d ) s++;
+        std::uint64_t p = 1ULL << (16 + s), m = p / d + 1;
+        const bool longer = m * d - p > (1ULL << s);
+        if( longer ) { s++; p <<= 1; m = p / d + 1; }
+        I("ldi", "r22", num(static_cast<long long>(m & 0xFF)));
+        I("ldi", "r23", num(static_cast<long long>(m >> 8 & 0xFF)));
+        I("ldi", "r26", "0");
+        I("mul", "r24", "r22");
+        I("mov", "r19", "r1");
+        I("mul", "r25", "r23");
+        I("movw", "r20", "r0");
+        for( const char* pair : { "r25 r22", "r24 r23" } ) {
+            I("mul", std::string(pair, 3), std::string(pair + 4));
+            I("add", "r19", "r0");
+            I("adc", "r20", "r1");
+            I("adc", "r21", "r26");
+        }
+        I("clr", "r1");
+        int shift = s;
+        if( longer ) {                                          // the bit 16: ((x - t) / 2 + t) >> (s - 1)
+            I("sub", "r24", "r20"); I("sbc", "r25", "r21");
+            I("lsr", "r25");        I("ror", "r24");
+            I("add", "r24", "r20"); I("adc", "r25", "r21");
+            shift = s - 1;
+        }
+        else I("movw", "r24", "r20");
+        if( shift >= 8 ) { I("mov", "r24", "r25"); I("ldi", "r25", "0"); shift -= 8; }
+        for( int k = 0; k < shift; k++ ) { I("lsr", "r25"); I("ror", "r24"); }
+    }
+
+    // x / d and x % d for an integer of 16 bits: with a sign, the number without it, that is put back
+    void divide_known(const std::string& o, const Operand& x, unsigned d, const Entry& to, bool rsg) {
+        const bool sign = o[0] == 's', rest = o[1] == 'r';
+        load_operand_bytes(24, 2, x);
+        const std::string plus = new_label(), done = new_label();
+        if( sign ) {
+            I("mov", "r27", "r25");                             // its highest bit is the sign
+            I("sbrs", "r25", "7");
+            I("rjmp", plus);
+            I("com", "r25"); I("neg", "r24"); I("sbci", "r25", "0xFF");
+            L(plus);
+        }
+        if( rest ) I("movw", "r30", "r24");
+        divide_by(d);
+        if( rest ) {                                            // r31:r30 - q * d
+            I("ldi", "r22", num(static_cast<long long>(d & 0xFF)));
+            I("ldi", "r23", num(static_cast<long long>(d >> 8)));
+            I("mul", "r24", "r22"); I("sub", "r30", "r0"); I("sbc", "r31", "r1");
+            I("mul", "r25", "r22"); I("sub", "r31", "r0");
+            if( d >> 8 ) { I("mul", "r24", "r23"); I("sub", "r31", "r0"); }
+            I("clr", "r1");
+            I("movw", "r24", "r30");
+        }
+        if( sign ) {
+            I("sbrs", "r27", "7");
+            I("rjmp", done);
+            I("com", "r25"); I("neg", "r24"); I("sbci", "r25", "0xFF");
+            L(done);
+        }
+        store_regs(to, 24, 2, rsg);
+    }
+
     void binary_op(binary_op_t op) override {
         if( is_float_op(op.op) ) { float_op(op); return; }
         const std::string& o = op.op;
@@ -7955,6 +8137,12 @@ public:
 
         if( o == "shl" || o == "shr" || o == "sar" ) {
             load_operand_bytes(18, N, op.a);
+            if( const long long by = op.b.literal ? parse_lit(op.b.text) : 0; by > 0 && by < static_cast<long long>(8 * N) ) {
+                shift_by(static_cast<std::size_t>(by), N, o);
+                store_regs(d, 18, N, rsg);
+                vars[op.dst] = d;
+                return;
+            }
             load_operand_bytes(26, 1, op.b);                 // shift count
 
             const std::string top = new_label(), end = new_label();
@@ -7990,6 +8178,13 @@ public:
                 vars[op.dst] = d;
                 return;
             }
+
+            if( o != "mul" && N == 2 && op.b.literal && ! op.a.literal )
+                if( const long long by = parse_lit(op.b.text); by > 2 && by < (o[0] == 's' ? 32768 : 65536) && (by & (by - 1)) ) {
+                    divide_known(o, op.a, static_cast<unsigned>(by), d, rsg);
+                    vars[op.dst] = d;
+                    return;
+                }
 
             const int ab = M == 4 ? 22 : 24;
             const int bb = M == 4 ? 18 : 22;
@@ -8085,6 +8280,17 @@ public:
             };
 
             for( std::size_t k = 0; k < N; k++ ) {
+                if( kind == LIT ) {                              // r18.. take a constant
+                    const std::string a = rk(18, k);
+                    const long long v = lit >> (8 * k) & 0xFF, minus = -static_cast<unsigned long long>(lit) >> (8 * k) & 0xFF;
+                    if( o == "add" )      { I(k ? "sbci" : "subi", a, num(minus)); continue; }
+                    else if( o == "sub" ) { I(k ? "sbci" : "subi", a, num(v)); continue; }
+                    else if( o == "and" ) { if( v != 0xFF ) I("andi", a, num(v)); continue; }
+                    else if( o == "or" )  { if( v ) I("ori", a, num(v)); continue; }
+                    else if( o == "xor" && (v == 0 || v == 0xFF) ) { if( v ) I("com", a); continue; }
+                    else if( cmp && k == 0 ) { I("cpi", a, num(v)); continue; }
+                    else if( cmp && v == 0 ) { I("cpc", a, "r1"); continue; }
+                }
                 const std::string s = src(k);
                 const std::string a = rk(18, k);
 
@@ -8331,6 +8537,7 @@ public:
  *   - 64-bit scalars live in REGISTER PAIRS (low word, high word):
  *         first operand  = (a2, a3)     second operand = (a4, a5)     result = (a2, a3)
  *         scratch for the 64-bit paths: a6, a7, a9
+ *         a5, a6, a7: values too, in a function with nothing of 64 bits (see pools_of)
  *     add / sub / mul / and / or / xor / shifts / comparisons are open-coded; div / rem call
  *     libgcc (__divdi3, __udivdi3, __moddi3, __umoddi3) with call8. `mul` needs the MUL32H option (muluh), the LX7 of the ESP32-S3 has it.
  *     A 32-bit value used where a 64-bit one is expected is extended by ITS signedness;
@@ -8432,6 +8639,41 @@ private:
 
     static const regalloc::Pools& pools() {
         static const regalloc::Pools p{ { 12, 13, 14 }, { 0 }, {}, {} };
+        return p;
+    }
+
+    // a5, a6 and a7 are scratch only for the values of 64 bits, the f16 and the atomic operations: in a function without
+    // them they can have values too, that a call doesn't lose. Not those where a parameter arrives.
+    regalloc::Pools pools_of(const struct prologue& pro, std::size_t last) const {
+        regalloc::Pools p = pools();
+        auto other = [&](const Ty& t) { return ! is_tuple(t) && ! is_void(t) && (is_vec(t) || size_of(t) > 4 || (is_float(t) && size_of(t) < 4)); };
+        bool plain = ! other(pro.ret);
+        for( std::size_t k = fn_first; k < last && plain; k++ )
+            std::visit([&](const auto& o) {
+                using T = std::decay_t<decltype(o)>;
+                if constexpr( std::is_same_v<T, struct atomic_op> || std::is_same_v<T, struct syscall_op> || std::is_same_v<T, struct thread_op>
+                           || std::is_same_v<T, struct loc_load_op> || std::is_same_v<T, struct loc_store_op>
+                           || std::is_same_v<T, struct loc_get_op> || std::is_same_v<T, struct loc_set_op> ) plain = false;
+                if constexpr( requires { o.type; } )    plain &= ! other(o.type);
+                if constexpr( requires { o.to; } )      plain &= ! other(o.to);
+                if constexpr( std::is_same_v<T, struct cast_op> ) plain &= ! other(o.from);
+                if constexpr( requires { o.ret; } )     plain &= ! other(o.ret);
+                if constexpr( requires { o.operand; } ) plain &= ! other(o.operand) && ! other(o.result);
+                if constexpr( requires { o.params; } )  for( const auto& t : o.params ) plain &= ! other(t);
+                if constexpr( requires { o.types; } )   for( const auto& t : o.types ) plain &= ! other(t);
+            }, prog->set[k]);
+        std::size_t arrive = pro.params.size() + is_tuple(pro.ret);
+        for( std::size_t k = fn_first; k < last && plain; k++ ) {       // a call puts what it passes there too, from a2 on
+            if( auto* c = std::get_if<struct call_op>(&prog->set[k]) ) {
+                arrive = std::max(arrive, c->args.size() + c->sret);
+                if( auto it = sigs.find(resolve(c->callee)); it != sigs.end() ) for( const auto& t : it->second ) plain &= ! other(t);
+            }
+            if( auto* c = std::get_if<struct call_indirect_op>(&prog->set[k]) ) arrive = std::max(arrive, c->args.size() + c->sret);
+        }
+        if(! plain ) return p;
+        std::vector<int> more;
+        for( int r = 7; r >= 5; r-- ) if( static_cast<std::size_t>(r - 2) >= arrive ) more.push_back(r);
+        p.saved.insert(p.saved.begin(), more.begin(), more.end());
         return p;
     }
 
@@ -8794,8 +9036,8 @@ private:
     void store_slot(R r, const Entry& e, std::size_t size) {
         if( e.reg >= 0 ) {
             const R d = static_cast<R>(e.reg);
-            if( r != d ) I("mov", rn(d), rn(r));
-            normalize(d, e.slot_bytes, is_signed_kind(e.type.kind));
+            if( e.slot_bytes < 4 ) normalize(d, e.slot_bytes, is_signed_kind(e.type.kind), r);
+            else if( r != d )      I("mov", rn(d), rn(r));
             return;
         }
         st(r, size, "a15", e.off);
@@ -8897,11 +9139,13 @@ private:
         extend_hi(hi, lo, is_signed_kind(e.type.kind));
     }
 
-    void normalize(R r, std::size_t size, bool sgn) {
+    void normalize(R r, std::size_t size, bool sgn) { normalize(r, size, sgn, r); }
+
+    void normalize(R r, std::size_t size, bool sgn, R from) {
         if( size >= 4 ) return;
 
-        if( sgn ) I("sext", rn(r), rn(r), size == 1 ? "7" : "15");
-        else      I("extui", rn(r), rn(r), "0", size == 1 ? "8" : "16");
+        if( sgn ) I("sext", rn(r), rn(from), size == 1 ? "7" : "15");
+        else      I("extui", rn(r), rn(from), "0", size == 1 ? "8" : "16");
     }
 
     // memory -> memory through a8. `al` is the alignment of the data (never read more
@@ -9022,8 +9266,16 @@ private:
             }
         }
 
+        // one or two: straight to where they go. (ld may use a11: the second one is the last to be loaded)
+        bool few = ! sret && args.size() <= 2;
+        for( const ArgLoc& l : locs ) few &= l.reg && ! l.wide;
+        if( few ) {
+            if( target ) { if( target_lea ) lea(A9, target->off); else load_word(A9, *target); }
+            for( std::size_t k = 0; k < args.size(); k++ ) load_operand(static_cast<R>(A10 + locs[k].w), args[k]);
+        }
+
         int words = sret ? 1 : 0;
-        for( std::size_t k = 0; k < args.size(); k++ ) {
+        for( std::size_t k = 0; k < args.size() && ! few; k++ ) {
             if(! locs[k].reg ) continue;
 
             if( locs[k].wide ) load_operand64(ARG[locs[k].w], ARG[locs[k].w + 1], args[k]);
@@ -9035,7 +9287,7 @@ private:
 
         // the target in a9 (not an argument register; ld may use a11, still free here), then the
         // arguments from a2.. to the callee's a2.. (our a10..)
-        if( target ) {
+        if( target && ! few ) {
             if( target_lea ) lea(A9, target->off);
             else             load_word(A9, *target);
         }
@@ -9293,7 +9545,7 @@ public:
     // `select` is a conditional move (moveqz, in the core of the ISA).
     void program(Ins& ins) override {
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
-                                    ir_passes::Options{ .vector_sums = false, .selects = true });
+                                    ir_passes::Options{ .vector_sums = false, .selects = true, .counts = true, .answers = true, .powers = true, .word = 4, .unfold = 96, .recursion = 100 });
         prog = &ins;
     }
 
@@ -9326,6 +9578,18 @@ public:
         vars[op.dst] = d;
     }
 
+    // made by the optimizer: value + (a < b), with no sign
+    void count_op(count_op_t op) override {
+        load_operand(ACC, op.value);
+        const R a = in(SEC, op.a), b = in(ADR, op.b);
+        I("bgeu", rn(a), rn(b), "1f");
+        I("addi", rn(ACC), rn(ACC), "1");
+        local_label("1");
+        Entry d = make_result(op.type);
+        store_slot(ACC, d, d.slot_bytes);
+        vars[op.dst] = d;
+    }
+
     void prologue(prologue_t prologue) override {
         stack_sz = SAVE_AREA;
         current  = prologue.identifier;
@@ -9336,7 +9600,8 @@ public:
         std::size_t last = pc;
         while( ! std::holds_alternative<struct epilogue>(prog->set[last]) ) last++;
         fn_first = pc;
-        plan = regalloc::Pass(prog->set, pc, last, pools()).run(
+        const regalloc::Pools given = pools_of(prologue, last);
+        plan = regalloc::Pass(prog->set, pc, last, given).run(
             [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); },
             regalloc::Features{ .x86_folds = false, .float_registers = false, .half_in_gpr = true,
                                 .a64_addresses = false, .max_size = 4 },
@@ -9369,7 +9634,7 @@ public:
         I("mov", "a15", "a1");
 
         a0_at = -1;
-        if(! plan.used_saved.empty() ) {           // a0 holds a value: the return address waits here
+        if( std::count(plan.used_saved.begin(), plan.used_saved.end(), 0) ) {           // a0 holds a value: the return address waits here
             a0_at = alloca_bytes(4, 4);
             a0v_at = alloca_bytes(4, 4);
             st(A0, 4, "a15", a0_at);
@@ -9531,12 +9796,14 @@ public:
     void deref_op(deref_op_t op) override {
         const Entry& src = var(op.src);
 
-        if( op.via_lea ) lea(ACC, src.off);
-        else             load_word(ACC, src);
+        std::string from = "a2";
+        if( op.via_lea )                       lea(ACC, src.off);
+        else if( src.reg >= 0 && ! src.addr )  from = rn(static_cast<R>(src.reg));
+        else                                   load_word(ACC, src);
 
         Entry d = make_result(op.type);
-        if( d.reg >= 0 ) ld(static_cast<R>(d.reg), d.slot_bytes, is_signed_kind(d.type.kind), "a2", 0);
-        else             copy("a2", 0, "a15", d.off, d.slot_bytes, align_of(op.type));
+        if( d.reg >= 0 ) ld(static_cast<R>(d.reg), d.slot_bytes, is_signed_kind(d.type.kind), from, 0);
+        else             copy(from, 0, "a15", d.off, d.slot_bytes, align_of(op.type));
         vars[op.dst] = d;
     }
 
@@ -9563,8 +9830,7 @@ public:
 
         if(! scalar ) throw std::runtime_error("codegen: can't store a scalar into '" + op.target + "'");
 
-        load_operand(ACC, op.value);
-        store_slot(ACC, t, nb);
+        store_slot(in(t.reg >= 0 ? static_cast<R>(t.reg) : ACC, op.value), t, nb);
     }
 
     void storep_op(storep_op_t op) override {
@@ -9728,24 +9994,41 @@ public:
         const bool shift = o == "shl" || o == "shr" || o == "sar";
 
         // the operands where they are, unless the operation wants them cut to `size` first
-        R ra, rb;
-        if( (signed_ops.count(o) || unsigned_ops.count(o)) && size < 4 ) {
-            bool sg = signed_ops.count(o) > 0;
-            load_operand(ACC, op.a);
-            load_operand(SEC, op.b);
-            normalize(ACC, size, sg);
-            if(! shift ) normalize(SEC, size, sg);
-            ra = ACC, rb = SEC;
-        } else {
-            ra = in(ACC, op.a);
-            rb = in(SEC, op.b);
+        const bool sg = signed_ops.count(o) > 0, cuts = (sg || unsigned_ops.count(o)) && size < 4;
+        auto cut = [&](R r, const Operand& x) {
+            if(! cuts ) return in(r, x);
+            if(! x.literal )                                    // a value of this type is always kept like that
+                if( const Entry& e = var(x.text); ! e.addr && ! is_tuple(e.type) && size_of(e.type) == size && is_signed_kind(e.type.kind) == sg ) return in(r, x);
+            load_operand(r, x);
+            normalize(r, size, sg);
+            return r;
+        };
+        const R ra = cut(ACC, op.a);
+
+        const auto* next = pc + 1 < prog->set.size() ? std::get_if<struct branch_op>(&prog->set[pc + 1]) : nullptr;
+        if( cc.count(o) ) {
+            if( fused(pc) && next && next->cond == op.dst && jump_with_constant(o, next->nonzero, op.b, ra, size, label_of(next->target)) ) {
+                branch_done = pc + 1;
+                vars[op.dst] = make_result(op.result);
+                return;
+            }
         }
+        else if( op.b.literal ) {
+            Entry d = make_result(op.result);
+            const R rd = d.reg >= 0 ? static_cast<R>(d.reg) : ACC;
+            if( with_constant(op, ra, rd, size) ) {
+                store_slot(rd, d, d.slot_bytes);
+                vars[op.dst] = d;
+                return;
+            }
+        }
+        const R rb = shift ? in(SEC, op.b) : cut(SEC, op.b);
         const std::string a = rn(ra), b = rn(rb);
 
         auto it = cc.find(o);
         if( it != cc.end() ) {
             // only the branch right after reads it: that branch is the comparison
-            const auto* br = pc + 1 < prog->set.size() ? std::get_if<struct branch_op>(&prog->set[pc + 1]) : nullptr;
+            const auto* br = next;
             if( fused(pc) && br && br->cond == op.dst ) {
                 static const std::unordered_map<std::string, const char*> inverse = {
                     { "beq", "bne" }, { "bne", "beq" }, { "blt", "bge" }, { "bge", "blt" },
@@ -9806,11 +10089,57 @@ public:
             ld(ACC, 4, false, "a15", s.off);
             store_slot(ACC, d, d.slot_bytes);
         } else {
-            load_operand(ACC, Operand{ op.src, false });
-            store_slot(ACC, d, d.slot_bytes);
+            store_slot(in(ACC, Operand{ op.src, false }), d, d.slot_bytes);
         }
 
         vars[op.dst] = d;
+    }
+
+    // the operations with a constant in the instruction. `ra` has the other operand already
+    bool with_constant(const binary_op_t& op, R ra, R rd, std::size_t size) {
+        if(! op.b.literal ) return false;
+        const std::string& o = op.op;
+        const long long v = size == 4 ? static_cast<std::int32_t>(static_cast<std::uint32_t>(parse_lit(op.b.text))) : parse_lit(op.b.text);
+        const std::string r = rn(rd), a = rn(ra);
+        if( (o == "add" && v >= -128 && v <= 127) || (o == "sub" && v >= -127 && v <= 128) ) { I("addi", r, a, n(o == "add" ? v : -v)); return true; }
+        if( v < 1 ) return false;
+        int bits = 0;
+        while( bits < 31 && (1LL << bits) < v ) bits++;
+        if( o == "mul" && (1LL << bits) == v && v > 1 )   { I("slli", r, a, n(bits)); return true; }
+        if( o == "and" && (1LL << bits) == v + 1 && v < 65536 ) { I("extui", r, a, "0", n(bits)); return true; }
+        if( o == "and" && v == 1 )                        { I("extui", r, a, "0", "1"); return true; }
+        if( v > 31 ) return false;
+        if( o == "shl" )  { I("slli", r, a, n(v)); return true; }
+        if( o == "sar" )  { I("srai", r, a, n(v)); return true; }
+        if( o == "shr" )  { if( v < 16 ) I("srli", r, a, n(v)); else I("extui", r, a, n(v), n(32 - v)); return true; }
+        return false;
+    }
+
+    // the same for a comparison and its jump. Only some numbers fit
+    bool jump_with_constant(const std::string& op, bool jumps, const Operand& b, R ra, std::size_t size, const std::string& target) {
+        if(! b.literal || size != 4 ) return false;
+        static const std::unordered_map<std::string, const char*> inverse = {
+            { "eq", "ne" }, { "ne", "eq" }, { "slt", "sge" }, { "sge", "slt" }, { "sgt", "sle" }, { "sle", "sgt" },
+            { "ult", "uge" }, { "uge", "ult" }, { "ugt", "ule" }, { "ule", "ugt" } };
+        std::string o = jumps ? op : inverse.at(op);
+        long long v = parse_lit(b.text);
+        if( v < -1 || v > 65536 ) return false;
+        if( o == "sgt" || o == "sle" || o == "ugt" || o == "ule" ) { v++; o = o == "sgt" ? "sge" : o == "sle" ? "slt" : o == "ugt" ? "uge" : "ult"; }
+        const std::string a = rn(ra);
+        if( v == 0 && (o == "eq" || o == "ne" || o == "slt" || o == "sge") ) {
+            I(o == "eq" ? "beqz" : o == "ne" ? "bnez" : o == "slt" ? "bltz" : "bgez", a, target);
+            return true;
+        }
+        const bool common = (v >= 2 && v <= 8) || v == 10 || v == 12 || v == 16 || v == 32 || v == 64 || v == 128 || v == 256;
+        if( o[0] == 'u' ) {
+            if( v == 1 ) { I(o == "ult" ? "beqz" : "bnez", a, target); return true; }
+            if(! common && v != 32768 && v != 65536 ) return false;
+            I(o == "ult" ? "bltui" : "bgeui", a, n(v), target);
+            return true;
+        }
+        if(! common && v != -1 && v != 1 ) return false;
+        I(o == "eq" ? "beqi" : o == "ne" ? "bnei" : o == "slt" ? "blti" : "bgei", a, n(v), target);
+        return true;
     }
 
     void label_op(label_op_t op) override {
