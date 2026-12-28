@@ -217,11 +217,66 @@ struct ret_op           { Operand value; };
 struct label_op         { std::string name; };
 struct br_op            { std::string target; };
 struct branch_op        { std::string cond, target; bool nonzero; };
-struct binary_op        { std::string dst, op; Ty operand, result; Operand a, b; };
+struct binary_op        { std::string dst, op; Ty operand, result; Operand a, b; bool pipelined = false; };   // pipelined: see quick_divisions
 // made by the optimizer, never by the parser: cond ? a : b
 struct select_op        { std::string dst; Ty type; std::string cond; Operand a, b; };
 // same: sum of `count` 8-byte integers, a multiple of eight
 struct vsum_op          { std::string dst; Ty type; Operand ptr, count; };
+// same: `while i < n { out[i] = f(a[i + c], ...); i++; }` over integers, 16 bytes at a time (map_vectors).
+// Gives the new `i`: what is left, or all of it if the vectors can't be used, is for the loop below.
+// Every address is a base + i * size + a constant.
+struct vector_step      {
+    std::string op;                         // of SSE2, or: load, store, copy
+    int dst = -1, a = -1, b = -1;           // registers. dst = a op b, or a op number
+    long long number = 0;
+    int base = -1;                          // load and store: which base, and `number` is the constant
+    bool sign = false;                      // load of a smaller number into a lane
+    std::size_t size = 0;                   // load: bytes of the number, if it isn't the one of the loop (avx2)
+};
+struct vmap_op          {
+    std::string dst; Ty type; Operand index, limit; bool is_signed = false;
+    std::vector<Operand> bases, scalars;    // scalar k is in every lane of the register `scalar_at[k]`
+    std::vector<int> scalar_at;
+    std::vector<std::pair<int, std::uint64_t>> numbers;     // register, what every lane has
+    std::size_t size = 1, lane = 1;         // bytes of a number in memory, and in the register
+    std::vector<vector_step> steps;
+    int out = 0;                            // the base of the store
+    struct Overlap { int base; long long first, last; };    // not if out - base is one of these
+    std::vector<Overlap> overlaps;
+    struct Apart { int base; std::size_t size; long long first, last, store; };     // numbers of another size: not if they touch
+    std::vector<Apart> apart;
+    int iota_at = -1;                       // the register that has 0, 1, 2...: for the index as a value
+    bool avx2 = false;                      // 32 bytes at a time, or nothing: `load` widens, and there are also
+                                            // guard (stores a where b isn't 0) and sum (adds a to `total_at`)
+    int down = 0;                           // the index goes down, while i > limit (1) or i >= limit (2)
+    int total_at = -1;                      // the register that vtotal_op, right after it, reads
+    int other_total = -1;                   // a second one, so that a turn doesn't wait for the one before
+    int extreme = 0;                        // it isn't a sum: the biggest (1) or the smallest (-1), that was `start`
+    bool extreme_signed = false;
+    Operand start;
+    bool twice = false;                     // two turns can be done at the same time, if `overlaps` allow it
+};
+// same: `while i < n && a[i] == b[i] && a[i] != 0 { i++; }`, 16 bytes at a time (scan_vectors). Gives how many
+// turns are sure to happen; the loop below does what is left. `pointers` are the addresses of the first ones.
+struct vscan_op         {
+    std::string dst; Ty type; std::vector<Operand> pointers;
+    bool bounded = false; Operand limit;    // bytes that can be read, not zero
+    std::size_t size = 1;                   // bytes of a number
+    struct Test { int a, b; std::uint64_t number; bool equal; };    // goes on if a[i] is (or isn't) b[i], or the number (b < 0)
+    std::vector<Test> tests;
+};
+// same: dst = a / b and, in the vhigh_op right after it, dst = c / d. Two f64 in one division.
+struct vdiv_op          { std::string dst; Ty type; Operand a, b, c, d; };
+struct vhigh_op         { std::string dst; Ty type; };
+// same: `while n > 0 && p[-1] > x { p[0] = p[-1]; p--; n--; }`, 32 bytes at a time with AVX2 (shift_vectors). Gives how
+// many it moved: the loop below does what is left. `from` is the address of p[-1], and `count` isn't zero.
+struct vshift_op        { std::string dst; Ty type; Operand from, count, limit; std::string test; std::size_t size = 8; };
+// same: the memory at this address will be read soon, maybe. It can't fail (halve_ranges)
+struct prefetch_op      { std::string src; };
+// same: `while i < j { swap(a[i], a[j]); i++; j--; }`, 32 bytes of each side at a time with AVX2 (reverse_ranges). Gives how many
+struct vreverse_op      { std::string dst; Ty type; Operand low, high; std::size_t size = 8; };     // addresses of a[i] and a[j]
+// the sum that the vmap_op right before it made
+struct vtotal_op        { std::string dst; Ty type; int at = 0; bool flipped = false; };     // flipped: the highest bit
 struct cast_op          { std::string dst; Ty to, from; std::string src; };
 struct syscall_op       { std::string dst, number; std::vector<Operand> args; };
 // op: load, store, swap, add, sub, and, or, xor (they give what was there), cas (the same: it's equal
@@ -249,7 +304,7 @@ E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
 E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(str_op) \
-E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op)
+E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
 
 #define X(id) , id
 using Instruction = std::variant<std::monostate INSTRUCTION_SET(X)>;

@@ -82,6 +82,7 @@ struct Plan {
     std::unordered_map<std::size_t, Address> address;   // memory accesses with a folded address
     std::unordered_map<std::size_t, long long> mask;    // `(a & mask) ==/!= 0`, done by the comparison
     std::unordered_map<std::size_t, std::size_t> memory;    // binary -> the `deref` of its second operand
+    std::unordered_map<std::size_t, std::size_t> update;    // storep -> the binary it does in the memory itself: `add $1, (p)`
     std::unordered_map<std::size_t, std::pair<int, int>> triple;    // `a * 3 + c`: slot of a, and 3 - 1
     std::vector<int>  used_saved;                   // callee-saved registers in use
     std::vector<int>  used_saved_floats;            // the same, of `saved_floats`
@@ -271,6 +272,25 @@ public:
                 result(o->dst, o->result);
             }
             else if( auto* o = std::get_if<vsum_op>(&it) ) { read(i, o->ptr); read(i, o->count); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<vscan_op>(&it) ) {
+                for( const auto& a : o->pointers ) read(i, a);
+                if( o->bounded ) read(i, o->limit);
+                result(o->dst, o->type);
+            }
+            else if( auto* o = std::get_if<vdiv_op>(&it) ) { for( auto* x : { &o->a, &o->b, &o->c, &o->d } ) read(i, *x); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<vhigh_op>(&it) ) result(o->dst, o->type);
+            else if( auto* o = std::get_if<vtotal_op>(&it) ) result(o->dst, o->type);
+            else if( auto* o = std::get_if<prefetch_op>(&it) ) read(i, o->src);
+            else if( auto* o = std::get_if<vreverse_op>(&it) ) { read(i, o->low); read(i, o->high); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<vshift_op>(&it) ) { read(i, o->from); read(i, o->count); read(i, o->limit); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<vmap_op>(&it) ) {         // the registers of a call are the backend's
+                read(i, o->index); read(i, o->limit);
+                if( o->extreme ) read(i, o->start);
+                for( const auto& a : o->bases )   read(i, a);
+                for( const auto& a : o->scalars ) read(i, a);
+                is_call[i] = true;
+                result(o->dst, o->type);
+            }
             else if( auto* o = std::get_if<select_op>(&it) ) {
                 read(i, o->cond); read(i, o->a); read(i, o->b);
                 result(o->dst, o->type);
@@ -305,6 +325,7 @@ public:
         if( features.x86_folds ) {
             fold_addresses(n, size_of);
             fold_masks(n);
+            fold_updates(n, size_of);
             fold_loads(n, size_of);
             fold_triples(n, size_of);
         }
@@ -398,6 +419,7 @@ private:
             long access = 0;
             if( auto* o = std::get_if<deref_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) { ptr = &o->src; access = static_cast<long>(size_of(o->type)); }
             if( auto* o = std::get_if<storep_op>(&ins[first + i]); o && ! o->via_lea && ! by_ref(o->type) ) { ptr = &o->ptr; access = static_cast<long>(size_of(o->type)); }
+            if( auto* o = std::get_if<prefetch_op>(&ins[first + i]) ) { ptr = &o->src; access = 1; }
             if(! ptr ) continue;
             const bool a64 = features.a64_addresses && ! features.x86_folds;
 
@@ -470,14 +492,85 @@ private:
         }
     }
 
+    // `t = deref p; r = t + a; storep p, r`: one instruction on the memory.
+    template<class Size>
+    void fold_updates(std::size_t n, Size size_of) {
+        for( std::size_t k = 3; k < n; k++ ) {
+            auto* st = std::get_if<storep_op>(&ins[first + k]);
+            if(! st || st->via_lea || st->forced || st->value.literal || is_float(st->type) || ! plan.address.count(k) ) continue;
+            const int r = slot_of(st->value);
+            std::size_t j = 0;
+            auto* b = maker(r, k, j);
+            if(! b || plan.mask.count(j) || (b->op != "add" && b->op != "sub" && b->op != "and" && b->op != "or" && b->op != "xor") ) continue;
+            const std::size_t size = size_of(st->type);
+            if( size_of(b->operand) != size || size_of(b->result) != size || is_float(b->operand) || size < 4 ) continue;
+            const int t = op_a[j], a = op_b[j];
+            long long v = 0;
+            if(! temporary(t) || (a < 0 && ! small_literal(b->b, v)) || a == t ) continue;
+            std::size_t i = 0;                                  // where it is read
+            bool clear = true;
+            for( std::size_t q = k; q-- > 1 && clear; ) {
+                const Instruction& it = ins[first + q];
+                if( plan.of_ins[q] == t ) { i = q; break; }
+                clear = std::holds_alternative<binary_op>(it) || std::holds_alternative<load_op>(it) || std::holds_alternative<cast_op>(it)
+                     || std::holds_alternative<deref_op>(it) || std::holds_alternative<alloc_op>(it);
+            }
+            auto* d = i && clear ? std::get_if<deref_op>(&ins[first + i]) : nullptr;
+            if(! d || d->forced || plan.skip[i] || ! plan.address.count(i) || size_of(d->type) != size ) continue;
+            const Address &from = plan.address.at(i), &to = plan.address.at(k);
+            if( from.base != to.base || from.index != to.index || from.scale != to.scale || from.disp != to.disp ) continue;
+            bool same = same_value(from.base, i, k) && (from.index < 0 || same_value(from.index, i, k)) && (a < 0 || same_value(a, j, k));
+            // the other operand has the size of the operation, in a register
+            if(! same || (a >= 0 && plan.slots[a].size != size) ) continue;
+
+            auto& u = use[k];
+            u.erase(std::find(u.begin(), u.end(), r));
+            if( a >= 0 ) u.push_back(a);
+            plan.update[k] = j;
+            plan.slots[r].uses = plan.slots[t].uses = 0;
+            drop(i);
+            drop(j);
+        }
+    }
+
+    // The same with floats. What makes the other operand can be in the middle.
+    void fold_float(std::size_t i, int t, std::size_t n) {
+        std::size_t k = i + 1;
+        for( ; k < n && k < i + 12; k++ ) {
+            const Instruction& it = ins[first + k];
+            if( auto* b = std::get_if<binary_op>(&it) ) {
+                if( op_a[k] == t || op_b[k] == t ) break;
+                if( is_compare(b->op) || plan.fused[k] ) return;
+            }
+            else if(! std::holds_alternative<load_op>(it) && ! std::holds_alternative<deref_op>(it) && ! std::holds_alternative<cast_op>(it)
+                 && ! std::holds_alternative<alloc_op>(it) ) return;
+        }
+        auto* b = k < n ? std::get_if<binary_op>(&ins[first + k]) : nullptr;
+        if(! b || (op_a[k] != t && op_b[k] != t) ) return;          // too far
+        if( plan.skip[k] || plan.memory.count(k) || op_a[k] == op_b[k] || ! is_float(b->operand) || plan.slots[t].size < 4 ) return;
+        const bool either = b->op == "fadd" || b->op == "fmul";
+        if(! either && ((b->op != "fsub" && b->op != "fdiv") || op_b[k] != t) ) return;
+        const Address& a = plan.address[i];
+        for( int x : { a.base, a.index } ) if( x >= 0 && ! same_value(x, i, k) ) return;
+
+        auto& u = use[k];
+        u.erase(std::find(u.begin(), u.end(), t));
+        u.insert(u.end(), use[i].begin(), use[i].end());
+        plan.memory[k] = i;
+        plan.slots[t].uses = 0;
+        (op_b[k] == t ? op_b[k] : op_a[k]) = -1;
+        drop(i);
+    }
+
     // `t = deref p; r = a + t`: the sum reads the memory itself.
     template<class Size>
     void fold_loads(std::size_t n, Size size_of) {
         for( std::size_t i = 1; i + 1 < n; i++ ) {
             auto* load = std::get_if<deref_op>(&ins[first + i]);
             const int t = plan.of_ins[i];
-            if(! load || load->forced || ! plan.address.count(i) || ! temporary(t) || plan.slots[t].size != 8 ) continue;
+            if(! load || load->forced || ! plan.address.count(i) || ! temporary(t) || (plan.slots[t].size != 8 && ! plan.slots[t].flt) ) continue;
 
+            if( plan.slots[t].flt ) { fold_float(i, t, n); continue; }
             std::size_t k = i + 1;
             while( k < n && (std::holds_alternative<load_op>(ins[first + k]) || std::holds_alternative<move_op>(ins[first + k])) ) k++;
             auto* b = k < n ? std::get_if<binary_op>(&ins[first + k]) : nullptr;
@@ -731,7 +824,7 @@ private:
             bool crosses = false;
             for( const auto& r : slot.live )
                 for( std::size_t i = r.first / 2; i <= r.second / 2 && i < n && ! crosses; i++ )
-                    crosses = (is_call[i] || (slot.flt && std::holds_alternative<vsum_op>(ins[first + i])))
+                    crosses = (is_call[i] || (slot.flt && (std::holds_alternative<vsum_op>(ins[first + i]) || std::holds_alternative<vshift_op>(ins[first + i]))))
                            && r.first <= 2 * i && r.second > 2 * i;
 
             if( slot.flt ) {

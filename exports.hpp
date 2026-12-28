@@ -102,7 +102,7 @@ protected:
     long               sret_off = 0;
     std::vector<Entry> param_slots;
 
-    enum R { RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15 };
+    enum R { RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15, RBP };
 
     static constexpr int XMM = 16;
 
@@ -117,6 +117,7 @@ protected:
         int                 vsum_temps;     // how many of xmm4.. can be lost
         std::size_t         fargs;          // floats are passed in xmm0..
         bool                positional;     // argument k is in register k of its kind, counting both kinds
+        std::size_t         vmap_registers = 0;     // how many xmm a vectorized loop can lose: with 0 there are none
     };
 
     virtual const Abi& abi() const {
@@ -128,7 +129,7 @@ protected:
                 { RDI, RSI, RDX, RCX, R8, R9 },
                 { XMM + 8, XMM + 9, XMM + 10, XMM + 11, XMM + 12, XMM + 13, XMM + 14, XMM + 15 },
             },
-            0, RCX, 4, 8, false,
+            0, RCX, 4, 8, false, 16,
         };
         return sysv;
     }
@@ -209,6 +210,7 @@ protected:
             { "%r13b", "%r13w", "%r13d", "%r13" },
             { "%r14b", "%r14w", "%r14d", "%r14" },
             { "%r15b", "%r15w", "%r15d", "%r15" },
+            { "%bpl",  "%bp",   "%ebp",  "%rbp" },
         };
         return t[r][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
     }
@@ -219,8 +221,12 @@ protected:
 
     static std::string imm(long long v) { return "$" + std::to_string(v); }
 
-    static std::string mem(long off, long delta = 0) {
-        return std::to_string(-off + delta) + "(%rbp)";
+    // Where the slots are: from rbp, or from rsp when rbp is a register like the others (see `frameless`). How far they
+    // are from it is only known when the function ends: until then, the name isn't one of a register.
+    bool rbp_is_free = false;
+    const char* frame() const { return rbp_is_free ? "%FRAME" : "%rbp"; }
+    std::string mem(long off, long delta = 0) const {
+        return std::to_string(-off + delta) + "(" + frame() + ")";
     }
 
     static std::string rname(const std::string& n) {
@@ -433,6 +439,19 @@ protected:
         into = old;
     }
 
+    // What almost never runs doesn't stay in the way: it goes after the functions, and comes back.
+    virtual void cold(const std::string& l) {
+        into = false;
+        emit(".text 1\n%s:\n", c(l));
+        into = true;
+    }
+    virtual void warm(const std::string& back) {
+        I("jmp", back);
+        into = false;
+        emit(".text 0\n");
+        into = true;
+    }
+
     void float_op(const binary_op_t& op) {
         const Ty& t = op.operand;
         const std::size_t size = size_of(t);
@@ -482,6 +501,20 @@ protected:
             return;
         }
 
+        if( auto k = plan.memory.find(pc - fn_first); k != plan.memory.end() ) {
+            const Operand& other = ! op.b.literal && ! vars.count(op.b.text) ? op.a : op.b;
+            Entry d = make_result(op.result);
+            const int w = work_xmm(d), x = fvalue(other, t, w);
+            if( x != w ) I("movaps", xn(x), xn(w));
+            std::string m;
+            folded(m, k->second);
+            I(o.substr(1) + s, m, xn(w));
+            fresult(w, d);
+            vars[op.dst] = d;
+            return;
+        }
+
+        const std::string mnemonic = o == "fgreater" ? "max" : o == "fsmaller" ? "min" : o.substr(1);
         Operand a = op.a, b = op.b;
         auto reg = [&](const Operand& x) { return x.literal ? -1 : xmm_of(var(x.text)); };
         Entry d = make_result(op.result);
@@ -492,7 +525,7 @@ protected:
         }
         const int x = fvalue(a, t, w);
         if( x != w ) I("movaps", xn(x), xn(w));
-        I(o.substr(1) + s, fsource(b, t, 1), xn(w));
+        I(mnemonic + s, fsource(b, t, 1), xn(w));
         fresult(w, d);
         vars[op.dst] = d;
     }
@@ -549,15 +582,15 @@ protected:
                 I("testq", "%rax", "%rax");
                 I("js", big);
                 I(cvt, "%rax", xn(w));
-                I("jmp", done);
-                put_label(big);                              // half of it, keeping the bit that decides the rounding
+                put_label(done);
+                cold(big);                                   // half of it, keeping the bit that decides the rounding
                 I("movq", "%rax", "%rcx");
                 I("shrq", "$1", "%rcx");
                 I("andl", "$1", "%eax");
                 I("orq", "%rax", "%rcx");
                 I(cvt, "%rcx", xn(w));
                 I(std::string("add") + fs(size), xn(w), xn(w));
-                put_label(done);
+                warm(done);
             } else I(cvt, "%rax", xn(w));
             if( size_of(op.to) == 2 ) round_to_odd(w, w);
             fresult(w, d);
@@ -834,7 +867,7 @@ protected:
         emit(".LFE%d:\n", func);
         into = true;
         emit("movq %%rax, %%rdi\n"
-             "movl $60, %%eax\n"
+             "movl $231, %%eax\n"
              "syscall\n");
     }
 
@@ -844,7 +877,7 @@ protected:
             if(! args[k].literal || ! is_wide(types[k]) ) continue;
             const std::string name = "#" + args[k].text + ":" + std::to_string(size_of(types[k]));
             if(! vars.count(name) ) vars[name] = make_slot(types[k]);
-            wide_copy(wide_words(args[k], size_of(types[k]) / 8), words_at("%rbp", -vars[name].off), size_of(types[k]) / 8);
+            wide_copy(wide_words(args[k], size_of(types[k]) / 8), words_at(frame(), -vars[name].off), size_of(types[k]) / 8);
             args[k] = Operand{ name, false };
         }
 
@@ -926,7 +959,7 @@ protected:
             const Entry& e = var(o.text);
             if( e.addr || size_of(e.type) != n * 8 )
                 throw std::runtime_error("codegen: '" + o.text + "' isn't an integer of " + std::to_string(n * 64) + " bits");
-            return words_at("%rbp", -e.off);
+            return words_at(frame(), -e.off);
         }
         std::string bytes;
         for( std::uint64_t w : x86_wide::words_of(o.text, n) )
@@ -993,8 +1026,8 @@ protected:
         }
 
         // twice as long, with zeros (or the sign) next to it: the result is a window of it
-        const Words buffer = words_at("%rbp", -alloca_bytes(n * 16, 8)), count = wide_words(amount, n);
-        const Words other = words_at("%rbp", buffer.disp + static_cast<long>(n) * 8);
+        const Words buffer = words_at(frame(), -alloca_bytes(n * 16, 8)), count = wide_words(amount, n);
+        const Words other = words_at(frame(), buffer.disp + static_cast<long>(n) * 8);
         if( sign ) { fill(); to_xmm(R10, 1, 8); I("punpcklqdq", "%xmm1", "%xmm1"); }
         else       I("pxor", "%xmm1", "%xmm1");
         for( std::size_t k = 0; k < n; k += 2 ) {
@@ -1017,11 +1050,46 @@ protected:
         }
     }
 
+    bool uses_avx2 = false, wrote_avx2 = false;             // see `with_avx2`
     bool uses_multiply = false, uses_divide = false;        // the routines that this object needs
     bool wrote_multiply = false, wrote_divide = false;
 
     void wide_routines() {
         if( uses_multiply && ! wrote_multiply ) { emit(".text%s\n", x86_wide::multiply); wrote_multiply = true; }
+        if( uses_avx2 && ! wrote_avx2 ) {
+            // .LVcpu: 0 if nobody asked yet, 1 if there is AVX2 (and the system saves its registers), 2 if not
+            emit(".pushsection .data\n.LVcpu: .byte 0\n.popsection\n.text\n.p2align 4\n.LVdetect:\n");
+            into = true;
+            for( const char* r : { "%rax", "%rbx", "%rcx", "%rdx" } ) I("pushq", r);
+            I("movb", "$2", ".LVcpu(%rip)");
+            I("xorl", "%eax", "%eax");
+            I("cpuid");
+            I("cmpl", "$7", "%eax");
+            I("jb", ".LVdetected");
+            I("movl", "$1", "%eax");
+            I("cpuid");
+            I("andl", "$0x18000000", "%ecx");
+            I("cmpl", "$0x18000000", "%ecx");
+            I("jne", ".LVdetected");
+            I("xorl", "%ecx", "%ecx");
+            I("xgetbv");
+            I("andl", "$6", "%eax");
+            I("cmpl", "$6", "%eax");
+            I("jne", ".LVdetected");
+            I("movl", "$7", "%eax");
+            I("xorl", "%ecx", "%ecx");
+            I("cpuid");
+            I("testl", "$32", "%ebx");
+            I("jz", ".LVdetected");
+            I("movb", "$1", ".LVcpu(%rip)");
+            into = false;
+            emit(".LVdetected:\n");
+            into = true;
+            for( const char* r : { "%rdx", "%rcx", "%rbx", "%rax" } ) I("popq", r);
+            I("ret");
+            into = false;
+            wrote_avx2 = true;
+        }
         if( uses_divide && ! wrote_divide )     { emit(".text%s\n", x86_wide::divide);   wrote_divide = true; }
     }
 
@@ -1043,7 +1111,7 @@ protected:
         }
 
         Entry e = make_result(op.result);
-        const Words d = words_at("%rbp", -e.off);
+        const Words d = words_at(frame(), -e.off);
 
         if( o == "add" || o == "sub" ) {
             for( std::size_t k = 0; k < n; k++ ) {
@@ -1097,7 +1165,7 @@ protected:
             return;
         }
 
-        const Words d = words_at("%rbp", -e.off);
+        const Words d = words_at(frame(), -e.off);
         const std::size_t same = std::min(from, to);
         if( is_wide(op.from) ) {
             const Words s = wide_words(src, from);
@@ -1301,7 +1369,9 @@ public:
         }
 
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
-                                    ir_passes::Options{ .vector_sums = true, .selects = true });
+                                    ir_passes::Options{ .casts = true, .unrolls = true, .vector_sums = true, .vector_scans = abi().vmap_registers > 0,
+                                                        .pairs = abi().vmap_registers > 0, .selects = true, .recursion = 100,
+                                                        .vector_maps = abi().vmap_registers });
         prog = &ins;
     }
 
@@ -1435,12 +1505,52 @@ public:
         vars.clear();
     }
 
+    // Can this function do without a frame, so that rbp is one more register? Only with what never needs a slot of
+    // more than a register, nor moves the stack.
+    bool frameless(const struct prologue& pro, std::size_t last) const {
+        if( abi().vmap_registers == 0 || pro.identifier == entrypoint ) return false;
+        auto simple = [](const Ty& t) { return is_void(t) || (ir_passes::scalar(t) && ! is_wide(t)); };
+        auto fits = [&](const std::vector<Ty>& types) {
+            std::size_t ints = 0, floats = 0;
+            for( const auto& t : types ) { if(! simple(t) || is_void(t) ) return false; (is_float(t) ? floats : ints)++; }
+            return ints <= abi().args.size() && floats <= abi().fargs;
+        };
+        if(! simple(pro.ret) || ! fits(pro.params) ) return false;
+        for( std::size_t k = fn_first + 1; k < last; k++ ) {
+            const auto& i = prog->set[k];
+            if( auto* o = std::get_if<struct call_op>(&i) )       { if( o->sret || ! simple(o->ret) || o->args.size() > 5 ) return false; }
+            else if( auto* o = std::get_if<struct alloc_op>(&i) )  { if(! simple(o->type) ) return false; }
+            else if( auto* o = std::get_if<struct deref_op>(&i) )  { if(! simple(o->type) ) return false; }
+            else if( auto* o = std::get_if<struct storep_op>(&i) ) { if(! simple(o->type) ) return false; }
+            else if( auto* o = std::get_if<struct cast_op>(&i) )   { if(! simple(o->to) || ! simple(o->from) ) return false; }
+            else if( auto* o = std::get_if<struct binary_op>(&i) ) { if(! simple(o->operand) || ! simple(o->result) || o->op == "frem" ) return false; }
+            else if( ! std::holds_alternative<struct load_op>(i) && ! std::holds_alternative<struct store_op>(i) && ! std::holds_alternative<struct ptr_to_op>(i)
+                  && ! std::holds_alternative<struct ret_op>(i) && ! std::holds_alternative<struct label_op>(i) && ! std::holds_alternative<struct br_op>(i)
+                  && ! std::holds_alternative<struct branch_op>(i) && ! std::holds_alternative<struct select_op>(i) && ! std::holds_alternative<struct str_op>(i)
+                  && ! std::holds_alternative<struct destroyer_op>(i) && ! std::holds_alternative<struct syscall_op>(i) && ! std::holds_alternative<struct vsum_op>(i)
+                  && ! std::holds_alternative<struct vmap_op>(i) && ! std::holds_alternative<struct vtotal_op>(i) && ! std::holds_alternative<struct vscan_op>(i)
+                  && ! std::holds_alternative<struct prefetch_op>(i) && ! std::holds_alternative<struct vreverse_op>(i) && ! std::holds_alternative<struct vshift_op>(i) && ! std::holds_alternative<struct vdiv_op>(i) && ! std::holds_alternative<struct vhigh_op>(i)
+                  && ! std::holds_alternative<std::monostate>(i) ) return false;
+        }
+        return true;
+    }
+
     void prologue(prologue_t prologue) override {
         std::size_t last = pc;
         while( ! std::holds_alternative<struct epilogue>(prog->set[last]) ) last++;
 
         fn_first = pc;
-        plan = regalloc::Pass(prog->set, pc, last, abi().pools).run(
+        regalloc::Pools pools = abi().pools;
+        rbp_is_free = frameless(prologue, last);
+        if( rbp_is_free ) pools.saved.push_back(RBP);
+        std::size_t float_params = 0;
+        bool leaf = abi().vmap_registers > 0;
+        for( const auto& p : prologue.params ) float_params += is_float(p);
+        for( std::size_t k = pc; k < last; k++ )
+            leaf &= ! std::holds_alternative<struct call_op>(prog->set[k]) && ! std::holds_alternative<struct call_indirect_op>(prog->set[k]);
+        if( leaf && float_params <= 3 )                         // nothing else arrives in them, or leaves
+            for( int x = 7; x >= 3; x-- ) pools.floats.push_back(XMM + x);
+        plan = regalloc::Pass(prog->set, pc, last, pools).run(
             [](const Ty& t) { return size_of(t); }, [](morgana_type k) { return is_signed_kind(k); });
         by_slot.assign(plan.slots.size(), {});
         saved_at.clear();
@@ -1453,6 +1563,10 @@ public:
         param_slots.clear();
 
         into = false;
+        // A function that calls itself is entered all the time, and what it costs changes a lot with its place in the
+        // line of the cache (ackermann: 110 to 152 ms, the same code). This way it's always the same.
+        for( std::size_t k = fn_first; k < last; k++ )
+            if( auto* call = std::get_if<struct call_op>(&prog->set[k]); call && resolve(call->callee) == current ) { emit(".p2align 6\n"); break; }
         open_symbol(current);
         emit(".LFP%d:\n", func);
 
@@ -1474,7 +1588,7 @@ public:
         std::size_t nstack = 0;
         const std::vector<Place> place = places(prologue.params, fn_sret, nstack);
 
-        if( current != entrypoint )
+        if( current != entrypoint && ! rbp_is_free )
             for( std::size_t k = 0; k < plan.used_saved.size(); k++ ) saved_at.push_back(alloca_bytes(8, 8));
 
         // Memory first, then the registers all at once, then what came on the stack: the new
@@ -1489,7 +1603,7 @@ public:
             if( place[k].gpr < 0 ) continue;
 
             R arg = static_cast<R>(place[k].gpr);
-            if( by_ref(p) )       copy(rn(arg, 8), 0, "%rbp", -e.off, e.slot_bytes);
+            if( by_ref(p) )       copy(rn(arg, 8), 0, frame(), -e.off, e.slot_bytes);
             else if( e.reg >= 0 ) moves.push_back({ static_cast<R>(e.reg), arg, {}, 0 });
             else                  store_reg(arg, mem(e.off), e.slot_bytes);
         }
@@ -1506,20 +1620,32 @@ public:
             }
 
             I("movq", std::to_string(16 + abi().home + 8 * static_cast<std::size_t>(place[k].stack)) + "(%rbp)", "%rax");
-            if( by_ref(e.type) )   copy("%rax", 0, "%rbp", -e.off, e.slot_bytes);
+            if( by_ref(e.type) )   copy("%rax", 0, frame(), -e.off, e.slot_bytes);
             else                   put(RAX, e);
         }
     }
 
     // Writes the function around its body, with the cheapest prologue that works.
     void finish_frame() {
-        const std::string body = close_body();
+        std::string body = close_body();
 
         const auto& saved = plan.used_saved;
-        const bool frame = body.find("%rbp") != std::string::npos;
+        const bool frame = ! rbp_is_free && body.find("%rbp") != std::string::npos;
         const bool calls = body.find("\tcall ") != std::string::npos;
-        const std::size_t pad = frame || ! calls ? 0
-                              : out_area + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        std::size_t pad = frame || ! calls ? 0
+                        : out_area + (saved.size() % 2 == 0 ? 8 : 0);  // rsp is a multiple of 16 in a call
+        if( rbp_is_free && body.find("(%FRAME)") != std::string::npos ) {
+            pad = align_up(stack_sz, 16) + (saved.size() % 2 == 0 ? 8 : 0);
+            std::string text;
+            std::size_t from = 0;
+            for( std::size_t at; (at = body.find("(%FRAME)", from)) != std::string::npos; from = at + 8 ) {
+                std::size_t number = at;
+                while( number > from && (std::isdigit(static_cast<unsigned char>(body[number - 1])) || body[number - 1] == '-') ) number--;
+                text.append(body, from, number - from);
+                text += std::to_string(static_cast<long>(pad) + std::atol(body.substr(number, at - number).c_str())) + "(%rsp)";
+            }
+            body = text + body.substr(from);
+        }
         auto reg = [&](std::size_t k) { return rn(static_cast<R>(saved[k]), 8); };
 
         into = true;
@@ -1652,7 +1778,7 @@ public:
             } else if( s.reg >= 0 ) {
                 store_reg(static_cast<R>(s.reg), mem(d.off, to), size_of(el));
             } else {
-                copy("%rbp", -s.off, "%rbp", -d.off + to, size_of(el));
+                copy(frame(), -s.off, frame(), -d.off + to, size_of(el));
             }
         }
 
@@ -1682,7 +1808,7 @@ public:
         else if( d.reg >= 0 )
             load_mem(static_cast<R>(d.reg), "(" + rn(base, 8) + ")", d.slot_bytes, is_signed_kind(op.type.kind));
         else
-            copy_value(op.type, rn(base, 8), 0, "%rbp", -d.off);
+            copy_value(op.type, rn(base, 8), 0, frame(), -d.off);
         vars[op.dst] = d;
     }
 
@@ -1691,13 +1817,13 @@ public:
         const std::size_t n = t.slot_bytes;
         const bool scalar = n == 1 || n == 2 || n == 4 || n == 8;
 
-        if( is_wide(t.type) ) { wide_copy(wide_words(op.value, n / 8), words_at("%rbp", -t.off), n / 8); return; }
+        if( is_wide(t.type) ) { wide_copy(wide_words(op.value, n / 8), words_at(frame(), -t.off), n / 8); return; }
 
         if(! op.value.literal ) {
             const Entry& s = var(op.value.text);
 
             if( is_tuple(s.type) && ! s.addr ) {
-                copy("%rbp", -s.off, "%rbp", -t.off, std::min(n, size_of(s.type)));
+                copy(frame(), -s.off, frame(), -t.off, std::min(n, size_of(s.type)));
                 return;
             }
         }
@@ -1733,6 +1859,21 @@ public:
     }
 
     void storep_op(storep_op_t op) override {
+        if( auto u = plan.update.find(pc - fn_first); u != plan.update.end() ) {
+            const auto& b = std::get<struct binary_op>(prog->set[fn_first + u->second]);
+            const std::size_t size = size_of(op.type);
+            std::string m;
+            folded(m);
+            std::string with;
+            if( b.b.literal ) with = imm(parse_lit(b.b.text));
+            else {
+                load_operand(RAX, b.b);
+                const Entry& e = var(b.b.text);
+                with = gpr_of(e) >= 0 ? rn(static_cast<R>(e.reg), size) : rn(RAX, size);
+            }
+            I(b.op + sfx(size), with, m);
+            return;
+        }
         std::string address;
         const bool ready = folded(address);
         const Entry p = ready ? Entry{} : var(op.ptr);
@@ -1746,7 +1887,7 @@ public:
                 return;
             }
             const Entry& s = var(op.value.text);
-            copy("%rbp", -s.off, "%rdx", 0, size_of(op.type));
+            copy(frame(), -s.off, "%rdx", 0, size_of(op.type));
             return;
         }
 
@@ -1800,7 +1941,7 @@ public:
 
             const Entry& s = var(op.value.text);
             I("movq", mem(sret_off), "%rax");
-            copy("%rbp", -s.off, "%rax", 0, size_of(fn_ret));
+            copy(frame(), -s.off, "%rax", 0, size_of(fn_ret));
         } else if( is_float(fn_ret) ) {
             fload(0, op.value, fn_ret);
         } else {
@@ -1820,6 +1961,89 @@ public:
 
         load_imm(RAX, parse_lit(op.number));
         I("syscall");
+
+        Entry d = make_result(make_ty(morgana_type::mi64));
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    // The address in rcx and the values in rdx and r8, which every ABI lets a call lose. A `mov` is
+    // enough to read; what stores is locked (`xchg` always is), so it's never seen out of order.
+    void atomic_op(atomic_op_t op) override {
+        // The processor only lets a load go before an older store: nothing but seq_cst has to stop that
+        const bool total = op.order == "seq_cst";
+        if( op.op == "fence" ) { if( total ) I("mfence"); return; }
+        if( op.op == "pause" ) { I("pause"); return; }
+
+        static const R ARG[3] = { RCX, RDX, R8 };
+        std::vector<Move> moves;
+        for( std::size_t k = 0; k < op.args.size(); k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::size_t n = size_of(op.type);
+        const std::string s = sfx(n), at = "(%rcx)", ax = rn(RAX, n), dx = rn(RDX, n), r8 = rn(R8, n);
+        R out = RDX;
+
+        if( op.op == "store" && ! total )         I("mov" + s, dx, at);
+        else if( op.op == "store" || op.op == "swap" ) I("xchg" + s, dx, at);
+        else if( op.op == "load" )                { I("mov" + s, at, ax); out = RAX; }
+        else if( op.dst.empty() && op.op != "cas" ) I("lock " + op.op + s, dx, at);      // add, sub, and, or, xor
+        else if( op.op == "add" )                 I("lock xadd" + s, dx, at);
+        else if( op.op == "sub" )                 { I("neg" + s, dx); I("lock xadd" + s, dx, at); }
+        else if( op.op == "cas" ) {
+            I("movq", "%rdx", "%rax");
+            I("lock cmpxchg" + s, r8, at);
+            out = RAX;
+        } else {                                                        // and, or, xor
+            const std::string again = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            I("mov" + s, at, ax);
+            into = false; emit("%s:\n", c(again)); into = true;
+            I("movq", "%rax", "%r8");
+            I(op.op + s, dx, r8);
+            I("lock cmpxchg" + s, r8, at);
+            I("jne", again);
+            out = RAX;
+        }
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        put(out, d);
+        vars[op.dst] = d;
+    }
+
+    // clone and exit go straight to the kernel. What the new thread needs is left in its stack: when it
+    // wakes up it has no frame, and none of this function's variables.
+    void thread_op(thread_op_t op) override {
+        std::vector<Move> moves;
+        if( op.op == "end" ) {
+            moves.push_back(move_of(RDI, op.args[0]));
+            moves.push_back(move_of(RSI, op.args[1]));
+            move_all(std::move(moves));
+            emit("movl $11, %%eax\n" "syscall\n" "xorl %%edi, %%edi\n" "movl $60, %%eax\n" "syscall\n" "ud2\n");
+            return;
+        }
+        static const R ARG[5] = { R8, R9, RSI, RDI, RDX };      // function, argument, stack, flags, id
+        for( std::size_t k = 0; k < 5; k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::string old = ".LTH" + std::to_string(func) + "_" + std::to_string(pc);
+        emit("movq %%r8, -16(%%rsi)\n"
+             "movq %%r9, -8(%%rsi)\n"
+             "subq $16, %%rsi\n"
+             "movq %%rdx, %%r10\n"
+             "xorl %%r8d, %%r8d\n"
+             "movl $56, %%eax\n"
+             "syscall\n"
+             "testq %%rax, %%rax\n"
+             "jnz %s\n"
+             "xorl %%ebp, %%ebp\n"
+             "popq %%rax\n"
+             "popq %%rdi\n"
+             "call *%%rax\n"
+             "xorl %%edi, %%edi\n"
+             "movl $60, %%eax\n"
+             "syscall\n", c(old));
+        into = false; emit("%s:\n", c(old)); into = true;
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(RAX, d);
@@ -1989,6 +2213,8 @@ public:
 
         if( k < 0 && op.b.literal && multiply_instead(op, size, sg, rem) ) return;
 
+        if( op.pipelined && ! sg && ! op.b.literal ) { divide_pipelined(op, size); return; }
+
         load_as(RAX, op.a, size, sg);
 
         if( k >= 1 && k <= 30 ) {              // signed: round towards zero
@@ -2025,7 +2251,7 @@ public:
 
         if( plan.skip[pc - fn_first] || skipped() ) return;
 
-        if( is_float_op(o) ) { float_op(op); return; }
+        if( is_float_op(o) || o == "fgreater" || o == "fsmaller" ) { float_op(op); return; }
         if( is_wide(op.operand) ) { wide_op(op); return; }
 
         if( o == "sdiv" || o == "srem" || o == "udiv" || o == "urem" ) { divide(op, size); return; }
@@ -2134,10 +2360,330 @@ public:
         vars[op.dst] = d;
     }
 
+    // Goes to `otherwise` if this processor has no AVX2. It's asked once in each run.
+    void with_avx2(const std::string& otherwise) {
+        const std::string known = local_label("_known"), ask = local_label("_ask");
+        uses_avx2 = true;
+        I("cmpb", "$1", ".LVcpu(%rip)");
+        I("jne", ask);
+        put_label(known);
+        cold(ask);
+        I("cmpb", "$0", ".LVcpu(%rip)");
+        I("jne", otherwise);
+        I("call", ".LVdetect");
+        I("cmpb", "$1", ".LVcpu(%rip)");
+        I("jne", otherwise);
+        warm(known);
+    }
+
+    // x / d with `divsd`: exact for numbers of 52 bits, as the error is smaller than 1 / d
+    void divide_pipelined(const binary_op_t& op, std::size_t size) {
+        const std::string slow = local_label("_slow"), done = local_label("_done");
+        load_as(RAX, op.a, size, false);
+        load_as(RCX, op.b, size, false);
+        if( size == 8 ) {
+            I("movq", "%rax", "%rdx");
+            I("orq", "%rcx", "%rdx");
+            I("shrq", "$52", "%rdx");
+            I("jnz", slow);
+        }
+        I("testq", "%rcx", "%rcx");                             // `div` is the one that fails
+        I("jz", slow);
+        I("xorps", "%xmm0", "%xmm0");
+        I("xorps", "%xmm1", "%xmm1");
+        I("cvtsi2sdq", "%rax", "%xmm0");
+        I("cvtsi2sdq", "%rcx", "%xmm1");
+        I("divsd", "%xmm1", "%xmm0");
+        I("cvttsd2siq", "%xmm0", "%rdx");
+        if( op.op == "urem" ) {
+            I("imulq", "%rcx", "%rdx");
+            I("subq", "%rdx", "%rax");
+        }
+        else I("movq", "%rdx", "%rax");
+        put_label(done);
+        cold(slow);
+        I("xorl", "%edx", "%edx");
+        I("divq", "%rcx");
+        if( op.op == "urem" ) I("movq", "%rdx", "%rax");
+        warm(done);
+        Entry d = make_result(op.result);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    void vdiv_op(vdiv_op_t op) override {
+        fload(1, op.b, op.type);
+        I("unpcklpd", xn(fvalue(op.d, op.type, 2)), "%xmm1");
+        fload(0, op.a, op.type);
+        const bool same = op.a.text == op.c.text && op.a.literal == op.c.literal;
+        I("unpcklpd", same ? "%xmm0" : xn(fvalue(op.c, op.type, 2)), "%xmm0");
+        I("divpd", "%xmm1", "%xmm0");
+        Entry d = make_result(op.type);
+        fput(0, d);
+        vars[op.dst] = d;
+    }
+
+    void vreverse_op(vreverse_op_t op) override {
+        const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc), end = l + "_end";
+        load_operand(RDX, op.low);
+        load_operand(RCX, op.high);
+        I("xorl", "%eax", "%eax");
+        const long long size = static_cast<long long>(op.size);
+        I("leaq", imm(size - 32).substr(1) + "(%rcx)", "%rcx");         // the last 32 bytes
+        I("leaq", "32(%rdx)", "%r10");
+        I("cmpq", "%r10", "%rcx");
+        I("jb", end);
+        with_avx2(end);
+        if( op.size <= 2 ) {
+            std::string bytes;
+            for( int k = 0; k < 32; k++ ) bytes.push_back(static_cast<char>(op.size == 1 ? 15 - k % 16 : (14 - k % 16 / 2 * 2) + k % 2));
+            I("vmovdqu", data_label(bytes) + "(%rip)", "%ymm2");
+        }
+        auto turned = [&](const std::string& m, const std::string& y) {
+            if( op.size == 8 ) { I("vpermq", "$0x1b, " + m, y); return; }
+            I("vpermq", "$0x4e, " + m, y);
+            if( op.size == 4 ) I("vpshufd", "$0x1b, " + y, y);
+            else               I("vpshufb", "%ymm2, " + y, y);
+        };
+        into = false;
+        emit(".p2align 5\n%s:\n", c(l));
+        into = true;
+        turned("(%rdx)", "%ymm0");
+        turned("(%rcx)", "%ymm1");
+        I("vmovdqu", "%ymm1", "(%rdx)");
+        I("vmovdqu", "%ymm0", "(%rcx)");
+        I("addq", imm(32 / size), "%rax");
+        I("addq", "$32", "%rdx");
+        I("subq", "$32", "%rcx");
+        I("leaq", "32(%rdx)", "%r10");
+        I("cmpq", "%r10", "%rcx");
+        I("jae", l);
+        I("vzeroupper");
+        put_label(end);
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    void prefetch_op(prefetch_op_t op) override {
+        std::string m;
+        if(! folded(m) ) { load_operand(RAX, Operand{ op.src, false }); m = "(%rax)"; }
+        I("prefetcht0", m);
+    }
+
+    void vtotal_op(vtotal_op_t op) override {                   // right after vmap_op
+        Entry d = make_result(op.type);
+        from_xmm(op.at, RAX, size_of(op.type));
+        if( op.flipped ) I("btcq", "$63", "%rax");
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    void vhigh_op(vhigh_op_t op) override {                     // right after vdiv_op: xmm0 still has both
+        Entry d = make_result(op.type);
+        I("unpckhpd", "%xmm0", "%xmm0");
+        fput(0, d);
+        vars[op.dst] = d;
+    }
+
+    void vshift_op(vshift_op_t op) override {
+        const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc), end = l + "_end";
+        const bool wide = op.size == 8, more = op.test.substr(1) == "gt", sg = op.test[0] == 's';
+        const std::string q = wide ? "q" : "d";
+        load_operand(R10, op.limit);
+        load_operand(RDX, op.from);
+        I("movq", "%r10", "%xmm1");
+        std::string count = source(op.count, RCX, 8, false);
+        if( count[0] == '$' ) { load_operand(RCX, op.count); count = "%rcx"; }
+        I("movq", count, "%xmm0");
+        I("xorl", "%eax", "%eax");
+        I("movq", "%xmm0", "%rcx");                             // how many are left
+        const int turn = wide ? 4 : 8;
+        I("cmpq", imm(turn), "%rcx");
+        I("jb", end);
+        with_avx2(end);
+        I("vpbroadcast" + q, "%xmm1", "%ymm1");
+        if(! sg ) {                                             // as signed: with the highest bit changed
+            I("vpcmpeqd", "%ymm2, %ymm2", "%ymm2");
+            I("vpsll" + q, wide ? "$63, %ymm2" : "$31, %ymm2", "%ymm2");
+            I("vpxor", "%ymm2, %ymm1", "%ymm1");
+        }
+        const std::string first = std::to_string(-32 + static_cast<int>(op.size)) + "(%rdx)", place = std::to_string(-32 + 2 * static_cast<int>(op.size)) + "(%rdx)";
+        into = false;
+        emit(".p2align 5\n%s:\n", c(l));
+        into = true;
+        I("movl", "%edx", "%r10d");                             // they start in the page of the last one?
+        I("andl", "$4095", "%r10d");
+        I("cmpl", imm(32 - static_cast<int>(op.size)), "%r10d");
+        I("jb", l + "_edge");
+        I("vmovdqu", first, "%ymm0");
+        std::string value = "%ymm0";
+        if(! sg ) { I("vpxor", "%ymm2, %ymm0", "%ymm3"); value = "%ymm3"; }
+        I("vpcmpgt" + q, more ? "%ymm1, " + value : value + ", %ymm1", "%ymm3");
+        I("vpmovmskb", "%ymm3", "%r10d");
+        I("cmpl", "$-1", "%r10d");
+        I("jne", l + "_out");
+        I("vmovdqu", "%ymm0", place);
+        I("subq", "$32", "%rdx");
+        I("addq", imm(turn), "%rax");
+        I("subq", imm(turn), "%rcx");
+        I("cmpq", imm(turn), "%rcx");
+        I("jae", l);
+        put_label(l + "_out");
+        I("vzeroupper");
+        put_label(end);
+        cold(l + "_edge");                                      // only one of them
+        I(wide ? "vmovq" : "vmovd", "(%rdx)", "%xmm0");
+        value = "%xmm0";
+        if(! sg ) { I("vpxor", "%xmm2, %xmm0", "%xmm3"); value = "%xmm3"; }
+        I("vpcmpgt" + q, more ? "%xmm1, " + value : value + ", %xmm1", "%xmm3");
+        I("vpmovmskb", "%xmm3", "%r10d");
+        I("testl", "$1", "%r10d");
+        I("jz", l + "_out");
+        I(wide ? "vmovq" : "vmovd", "%xmm0", std::to_string(op.size) + "(%rdx)");
+        I("subq", imm(static_cast<long long>(op.size)), "%rdx");
+        I("addq", "$1", "%rax");
+        I("subq", "$1", "%rcx");
+        I("cmpq", imm(turn), "%rcx");
+        I("jae", l);
+        warm(l + "_out");
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    void vscan_op(vscan_op_t op) override {
+        const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc);
+        const std::string one = op.size == 1 ? "b" : op.size == 2 ? "w" : "l", lanes = op.size == 1 ? "b" : op.size == 2 ? "w" : "d";
+        static constexpr R homes[] = { RDX, R10 };
+        std::vector<std::string> at;                            // of each pointer: its number in this turn
+        std::vector<std::string> reg;
+        for( std::size_t k = 0; k < op.pointers.size(); k++ ) {
+            reg.push_back(source(op.pointers[k], homes[k], 8, false, false));
+            if( reg.back()[0] == '$' ) { load_operand(homes[k], op.pointers[k]); reg.back() = rn(homes[k], 8); }
+            at.push_back("(" + reg.back() + ",%rax)");
+        }
+        std::string limit;
+        if( op.bounded ) limit = op.limit.literal ? imm(parse_lit(op.limit.text)) : source(op.limit, RCX, 8, false);
+        // the tests that want the same number go first: what goes on is all of them, and not the others
+        auto tests = op.tests;
+        std::stable_sort(tests.begin(), tests.end(), [](const auto& a, const auto& b) { return a.equal > b.equal; });
+        const bool wants = tests[0].equal;
+
+        I("xorl", "%eax", "%eax");
+        into = false;
+        emit(".p2align 4\n%s:\n", c(l));
+        into = true;
+        for( const auto& r : reg ) {                            // 16 bytes that end in the same page?
+            I("leaq", "(" + r + ",%rax)", "%rcx");
+            I("andl", "$4095", "%ecx");
+            I("cmpl", "$4080", "%ecx");
+            I("ja", l + "_edge");
+        }
+        for( std::size_t k = 0; k < tests.size(); k++ ) {
+            const auto& t = tests[k];
+            const std::string x = k ? "%xmm1" : "%xmm0";
+            I("movdqu", at[static_cast<std::size_t>(t.a)], x);
+            if( t.b >= 0 )            I("movdqu", at[static_cast<std::size_t>(t.b)], "%xmm2");
+            else if( t.number == 0 )  I("pxor", "%xmm2", "%xmm2");
+            else {
+                std::string bytes;
+                for( std::size_t b = 0; b < 16; b++ ) bytes.push_back(static_cast<char>(t.number >> (8 * (b % op.size))));
+                I("movdqu", data_label(bytes) + "(%rip)", "%xmm2");
+            }
+            I("pcmpeq" + lanes, "%xmm2", x);
+            if(! k ) continue;
+            if(! wants )      I("por", "%xmm1", "%xmm0");
+            else if( t.equal ) I("pand", "%xmm1", "%xmm0");
+            else { I("pandn", "%xmm0", "%xmm1"); I("movdqa", "%xmm1", "%xmm0"); }
+        }
+        I("pmovmskb", "%xmm0", "%ecx");
+        if( wants ) I("xorl", "$65535", "%ecx");
+        else        I("testl", "%ecx", "%ecx");
+        I("jnz", l + "_found");
+        I("addq", "$16", "%rax");
+        auto again = [&] {
+            if(! op.bounded ) { I("jmp", l); return; }
+            I("cmpq", limit, "%rax");
+            I("jb", l);
+            I("jmp", l + "_end");
+        };
+        again();
+        put_label(l + "_edge");                                 // one number, in the order of the program
+        for( const auto& t : op.tests ) {
+            const std::string x = op.size == 1 ? "%cl" : op.size == 2 ? "%cx" : "%ecx";
+            I("mov" + one, at[static_cast<std::size_t>(t.a)], x);
+            I("cmp" + one, t.b >= 0 ? at[static_cast<std::size_t>(t.b)] : imm(static_cast<long long>(t.number)), x);
+            I(t.equal ? "jne" : "je", l + "_end");
+        }
+        I("addq", imm(static_cast<long long>(op.size)), "%rax");
+        again();
+        put_label(l + "_found");
+        I("bsfl", "%ecx", "%ecx");
+        I("addq", "%rcx", "%rax");
+        put_label(l + "_end");
+        if( op.bounded ) {
+            if( limit[0] == '$' ) { load_operand(RCX, op.limit); limit = "%rcx"; }
+            I("cmpq", limit, "%rax");
+            I("cmovaq", limit, "%rax");
+        }
+        if( op.size > 1 ) I("shrq", op.size == 2 ? "$1" : "$2", "%rax");
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
     void vsum_op(vsum_op_t op) override {
         const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc);
         load_operand(RDX, op.ptr);
         load_operand(RCX, op.count);
+        if( abi().vmap_registers ) {
+            I("cmpq", "$32", "%rcx");
+            I("jb", l + "_sse");
+            with_avx2(l + "_sse");
+            I("vpxor", "%xmm0, %xmm0", "%xmm0");
+            for( const char* x : { "%xmm1", "%xmm3", "%xmm4" } ) I("vpxor", std::string(x) + ", " + x, x);
+            I("leaq", "(%rdx,%rcx,8)", "%rcx");
+            auto single = [&] {
+                I("vmovq", "(%rdx)", "%xmm2");
+                I("vpaddq", "%ymm2, %ymm0", "%ymm0");
+                I("addq", "$8", "%rdx");
+            };
+            put_label(l + "_align");
+            I("testb", "$31", "%dl");
+            I("jz", l + "_ready");
+            I("testb", "$7", "%dl");                            // it never will be
+            I("jnz", l + "_ready");
+            single();
+            I("jmp", l + "_align");
+            put_label(l + "_ready");
+            I("leaq", "-128(%rcx)", "%rax");
+            into = false;
+            emit(".p2align 5\n%s_wide:\n", c(l));
+            into = true;
+            I("vpaddq", "(%rdx), %ymm0", "%ymm0");
+            I("vpaddq", "32(%rdx), %ymm1", "%ymm1");
+            I("vpaddq", "64(%rdx), %ymm3", "%ymm3");
+            I("vpaddq", "96(%rdx), %ymm4", "%ymm4");
+            I("addq", "$128", "%rdx");
+            I("cmpq", "%rax", "%rdx");
+            I("jbe", l + "_wide");
+            put_label(l + "_tail");
+            I("cmpq", "%rcx", "%rdx");
+            I("je", l + "_fold");
+            single();
+            I("jmp", l + "_tail");
+            put_label(l + "_fold");
+            for( const char* y : { "%ymm1", "%ymm3", "%ymm4" } ) I("vpaddq", std::string(y) + ", %ymm0", "%ymm0");
+            I("vextracti128", "$1, %ymm0", "%xmm1");
+            I("vpaddq", "%xmm1, %xmm0", "%xmm0");
+            I("vpunpckhqdq", "%xmm0, %xmm0", "%xmm1");
+            I("vpaddq", "%xmm1, %xmm0", "%xmm0");
+            I("vmovq", "%xmm0", "%rax");
+            I("vzeroupper");
+            I("jmp", l + "_done");
+            put_label(l + "_sse");
+        }
         for( const char* x : { "%xmm0", "%xmm1", "%xmm2", "%xmm3" } ) I("pxor", x, x);
         I("leaq", "(%rdx,%rcx,8)", "%rcx");
         I("cmpq", "%rcx", "%rdx");
@@ -2186,6 +2732,312 @@ public:
         I("movhlps", "%xmm0", "%xmm1");
         I("paddq", "%xmm1", "%xmm0");
         I("movq", "%xmm0", "%rax");
+        put_label(l + "_done");
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
+    // `map_vectors`: the loop of `op.steps`, that ends with the new index in rcx
+    void vmap_op(vmap_op_t op) override {
+        static constexpr R homes[] = { RSI, RDI, R8, R9, R10, R11 };
+        const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc), done = l + "_end";
+        const long long turn = static_cast<long long>((op.avx2 ? 32 : 16) / op.lane);       // how many numbers
+        const bool flipped = op.extreme && op.lane == 8 && ! op.extreme_signed;     // compared as signed
+        if( op.extreme ) {
+            load_operand(RAX, op.start);
+            if( flipped ) I("btcq", "$63", "%rax");
+            I("movq", "%rax", xn(op.total_at));
+        }
+        else if( op.total_at >= 0 ) I("pxor", xn(op.total_at), xn(op.total_at));
+        auto extreme = [&](const std::string& value, const std::string& all, const std::string& tmp) {      // all = the one of both
+            if( op.lane == 4 ) { I(std::string("vp") + (op.extreme > 0 ? "max" : "min") + (op.extreme_signed ? "sd" : "ud"), value + ", " + all, all); return; }
+            I("vpcmpgtq", op.extreme > 0 ? all + ", " + value : value + ", " + all, tmp);
+            I("vblendvpd", tmp + ", " + value + ", " + all, all);
+        };
+
+        // some of them can be in the registers that the others go to: first all of them to xmm
+        std::vector<Operand> general = { op.index, op.limit };
+        general.insert(general.end(), op.bases.begin(), op.bases.end());
+        bool in_xmm = false;
+        for( const auto* all : { &op.scalars, &general } ) for( const auto& o : *all ) in_xmm |= ! o.literal && xmm_of(var(o.text)) >= 0;
+        for( std::size_t k = 0; k < op.scalars.size(); k++ ) {
+            const Entry* e = entry(op.scalars[k]);
+            if( ! in_xmm && e && ! e->addr && gpr_of(*e) >= 0 ) { I("movq", rn(static_cast<R>(e->reg), 8), xn(op.scalar_at[k])); continue; }
+            load_operand(RAX, op.scalars[k]);
+            I("movq", "%rax", xn(op.scalar_at[k]));
+        }
+        if( ! in_xmm ) {
+            std::vector<Move> moves;
+            for( std::size_t k = 0; k < general.size(); k++ ) moves.push_back(move_of(k == 0 ? RCX : k == 1 ? RDX : homes[k - 2], general[k]));
+            move_all(std::move(moves));
+        }
+        else {
+        for( std::size_t k = 0; k < general.size(); k++ ) { load_operand(RAX, general[k]); I("movq", "%rax", xn(static_cast<int>(k))); }
+        I("movq", "%xmm0", "%rcx");
+        I("movq", "%xmm1", "%rdx");
+        for( std::size_t k = 0; k < op.bases.size(); k++ ) I("movq", xn(static_cast<int>(k) + 2), rn(homes[k], 8));
+        }
+
+        I("cmpq", "%rdx", "%rcx");
+        if( op.down ) {
+            I(op.down == 2 ? (op.is_signed ? "jl" : "jb") : (op.is_signed ? "jle" : "jbe"), done);
+            I("subq", "%rcx", "%rdx");                          // minus how many
+            if( op.down == 2 ) I("subq", "$1", "%rdx");
+            I("negq", "%rdx");
+            I("andq", imm(-turn), "%rdx");
+        }
+        else {
+            I(op.is_signed ? "jge" : "jae", done);
+            I("subq", "%rcx", "%rdx");
+            I("andq", imm(-turn), "%rdx");
+        }
+        I("je", done);
+        // Is the array written where a turn could still have to read? With `more` bytes in each turn than 16.
+        auto near = [&](long long more, const std::string& then) {
+            for( const auto& o : op.overlaps ) {
+                I("leaq", imm(-o.first).substr(1) + "(" + rn(homes[op.out], 8) + ")", "%rax");
+                I("subq", rn(homes[o.base], 8), "%rax");
+                I("cmpq", imm(o.last - o.first + more), "%rax");
+                I("jbe", then);
+            }
+        };
+        const bool both = ! op.avx2 && op.lane == op.size && op.twice;      // 32 bytes at a time, and then 16
+        const std::string tight = l + "_tight", narrow = l + "_narrow";
+        if( both ) near(16, tight);
+        else       near(0, done);
+        if( op.down ) I("negq", "%rdx");
+        I("addq", "%rcx", "%rdx");
+        for( const auto& o : op.apart ) {                       // the memory read and the one written, from the first turn to the last
+            const std::string ok = l + "_apart" + std::to_string(&o - op.apart.data()), out = rn(homes[op.out], 8), read = rn(homes[o.base], 8);
+            auto at = [](long long constant, const std::string& base, const char* index, std::size_t size) { return std::to_string(constant) + "(" + base + "," + index + "," + std::to_string(size) + ")"; };
+            I("leaq", at(o.store, out, "%rcx", op.size), "%r10");
+            I("leaq", at(o.last, read, "%rdx", o.size), "%r11");
+            I("cmpq", "%r10", "%r11");
+            I("jbe", ok);
+            I("leaq", at(o.store, out, "%rdx", op.size), "%r10");
+            I("leaq", at(o.first, read, "%rcx", o.size), "%r11");
+            I("cmpq", "%r11", "%r10");
+            I("ja", done);
+            put_label(ok);
+        }
+        if( op.avx2 ) with_avx2(done);
+
+        auto spread = [&](const std::string& x) {               // the first lane to all of them
+            if( op.lane == 8 ) { I("punpcklqdq", x, x); return; }
+            if( op.lane == 1 ) I("punpcklbw", x, x);
+            if( op.lane <= 2 ) I("pshuflw", "$0, " + x, x);
+            I("pshufd", "$0, " + x, x);
+        };
+        auto constants = [&] {
+            for( int at : op.scalar_at ) spread(xn(at));
+            for( const auto& [at, v] : op.numbers ) {
+                if( v == 0 ) { I("pxor", xn(at), xn(at)); continue; }
+                std::string bytes;
+                for( std::size_t k = 0; k < 16; k++ ) bytes.push_back(static_cast<char>(v >> (8 * (k % op.lane))));
+                I("movdqu", data_label(bytes) + "(%rip)", xn(at));
+            }
+        };
+        constants();
+        std::string iota;
+        if( op.iota_at >= 0 ) {
+            std::string bytes;
+            for( long long k = 0; k < 32 / static_cast<long long>(op.lane); k++ )
+                for( std::size_t b = 0; b < op.lane; b++ ) bytes.push_back(static_cast<char>((op.down ? k - (turn - 1) : k) >> (8 * b)));
+            iota = data_label(bytes) + "(%rip)";
+            if(! op.avx2 ) I("movdqu", iota, xn(op.iota_at));
+        }
+        if( op.iota_at >= 0 ) op.other_total = -1;              // the second turn has other numbers
+
+        const std::size_t wider = op.lane / op.size;
+        auto yn = [](int x) { return "%ymm" + std::to_string(x); };
+        const std::string lanes = op.lane == 1 ? "b" : op.lane == 2 ? "w" : op.lane == 4 ? "d" : "q";
+        auto count_from = [&] {                                 // i, i + 1, i + 2...
+            if( op.iota_at < 0 ) return;
+            I("vmovq", "%rcx", xn(op.iota_at));
+            I("vpbroadcast" + lanes, xn(op.iota_at), yn(op.iota_at));
+            I("vpadd" + lanes, iota + ", " + yn(op.iota_at), yn(op.iota_at));
+        };
+        auto count_on = [&](long long by) {
+            if( op.iota_at < 0 ) return;
+            std::string bytes;
+            for( std::size_t k = 0; k < 32; k++ ) bytes.push_back(static_cast<char>(by >> (8 * (k % op.lane))));
+            I("vpadd" + lanes, data_label(bytes) + "(%rip), " + yn(op.iota_at), yn(op.iota_at));
+        };
+        auto widen = [&](int x) { I("vinserti128", "$1, " + xn(x) + ", " + yn(x), yn(x)); };
+        auto wide_steps = [&](long long further = 0, int total = -1) {     // the turns after this one, in another total
+            if( total < 0 ) total = op.total_at;
+            int guards = 0;
+            for( const auto& st : op.steps ) {
+                const std::size_t own = st.size ? st.size : op.size;
+                const long long back = op.down ? (turn - 1) * static_cast<long long>(own) : 0;     // the lowest address of this turn
+                const std::string m = st.base < 0 ? "" : std::to_string(st.number - back + further * static_cast<long long>(own)) + "(" + rn(homes[st.base], 8) + ",%rcx," + std::to_string(own) + ")";
+                if( st.op == "index" ) I("vmovdqa", yn(st.b), yn(st.dst));
+                else if( st.op == "cvtdq2ps" ) I("vcvtdq2ps", yn(st.a), yn(st.dst));
+                else if( st.op == "load" && own < op.lane )
+                    I(std::string("vpmov") + (st.sign ? "s" : "z") + "x" + (own == 1 ? "b" : own == 2 ? "w" : "d") + (op.lane == 2 ? "w" : op.lane == 4 ? "d" : "q"), m, yn(st.dst));
+                else if( st.op == "load" )  I("vmovdqu", m, yn(st.dst));
+                else if( st.op == "store" ) I("vmovdqu", yn(st.a), m);
+                else if( st.op == "extreme" ) extreme(yn(st.a), yn(total), yn(st.dst));
+                else if( st.op == "sum" )   I(op.lane == 8 ? "vpaddq" : "vpaddd", yn(st.a) + ", " + yn(total), yn(total));
+                else if( st.op == "guard" ) {                   // nothing to store is what happens most
+                    const std::string none = l + "_none" + std::to_string(guards), some = l + "_some" + std::to_string(guards++);
+                    I(op.lane == 8 ? "vmovmskpd" : "vmovmskps", yn(st.b), "%eax");
+                    I("testl", "%eax", "%eax");
+                    I("jz", none);
+                    I("cmpl", op.lane == 8 ? "$15" : "$255", "%eax");
+                    I("jne", some);
+                    I("vmovdqu", yn(st.a), m);                  // all of them: the other store is much slower
+                    cold(some);
+                    I(op.lane == 8 ? "vpmaskmovq" : "vpmaskmovd", yn(st.a) + ", " + yn(st.b), m);
+                    warm(none);
+                    put_label(none);
+                }
+                else I("v" + st.op, (st.b >= 0 ? yn(st.b) : imm(st.number)) + ", " + yn(st.a), yn(st.dst));
+            }
+        };
+        if( op.avx2 ) {
+            for( int at : op.scalar_at ) widen(at);
+            for( const auto& number : op.numbers ) widen(number.first);
+            count_from();
+            if( op.extreme ) I(op.lane == 8 ? "vpbroadcastq" : "vpbroadcastd", xn(op.total_at), yn(op.total_at));
+            if( op.other_total >= 0 ) {                         // two turns at a time
+                const std::string one = l + "_one", two = l + "_two", joined = l + "_joined";
+                I("movq", "%rdx", "%rax");
+                I("subq", "%rcx", "%rax");
+                if( op.down ) I("negq", "%rax");
+                I("andq", imm(-2 * turn), "%rax");
+                I("jz", one);
+                if( op.down ) I("negq", "%rax");
+                I("addq", "%rcx", "%rax");
+                if( op.extreme ) I("vmovdqa", yn(op.total_at), yn(op.other_total));
+                else             I("vpxor", xn(op.other_total) + ", " + xn(op.other_total), xn(op.other_total));
+                into = false;
+                emit(".p2align 5\n%s:\n", c(two));
+                into = true;
+                wide_steps();
+                wide_steps(op.down ? -turn : turn, op.other_total);
+                I(op.down ? "subq" : "addq", imm(2 * turn), "%rcx");
+                I("cmpq", "%rax", "%rcx");
+                I("jne", two);
+                if( op.extreme ) extreme(yn(op.other_total), yn(op.total_at), "%ymm0");
+                else             I(op.lane == 8 ? "vpaddq" : "vpaddd", yn(op.other_total) + ", " + yn(op.total_at), yn(op.total_at));
+                I("cmpq", "%rdx", "%rcx");
+                I("je", joined);
+                put_label(one);
+            }
+            into = false;
+            emit(".p2align 5\n%s_wide:\n", c(l));
+            into = true;
+            wide_steps();
+            count_on(op.down ? -turn : turn);
+            I(op.down ? "subq" : "addq", imm(turn), "%rcx");
+            I("cmpq", "%rdx", "%rcx");
+            I("jne", l + "_wide");
+            if( op.other_total >= 0 ) put_label(l + "_joined");
+            if( op.total_at >= 0 ) {
+                const std::string x = xn(op.total_at), add = op.lane == 8 ? "vpaddq" : "vpaddd";
+                I("vextracti128", "$1, " + yn(op.total_at), "%xmm0");
+                if( op.extreme ) {
+                    extreme("%xmm0", x, "%xmm1");
+                    I("vpshufd", "$0x4e, " + x, "%xmm0");
+                    extreme("%xmm0", x, "%xmm1");
+                    if( op.lane == 4 ) { I("vpshufd", "$0xb1, " + x, "%xmm0"); extreme("%xmm0", x, "%xmm1"); }
+                }
+                else {
+                I(add, "%xmm0, " + x, x);
+                I("vpshufd", "$0x4e, " + x, "%xmm0");
+                I(add, "%xmm0, " + x, x);
+                if( op.lane == 4 ) { I("vpshufd", "$0xb1, " + x, "%xmm0"); I(add, "%xmm0, " + x, x); }
+                }
+            }
+            I("vzeroupper");
+            put_label(done);
+            I("movq", "%rcx", "%rax");
+            Entry d = make_result(op.type);
+            put(RAX, d);
+            vars[op.dst] = d;
+            return;
+        }
+        if( wider == 1 && op.twice ) {                          // 32 bytes at a time, and at most one turn is left
+            I("leaq", imm(turn).substr(1) + "(%rcx)", "%rax");
+            I("cmpq", "%rdx", "%rax");
+            I("je", narrow);
+            with_avx2(narrow);
+            for( int at : op.scalar_at ) widen(at);
+            for( const auto& number : op.numbers ) widen(number.first);
+            count_from();
+            I("movq", "%rdx", "%rax");
+            I("subq", "%rcx", "%rax");
+            I("andq", imm(-2 * turn), "%rax");
+            I("addq", "%rcx", "%rax");
+            into = false;
+            emit(".p2align 5\n%s_wide:\n", c(l));
+            into = true;
+            wide_steps();
+            count_on(2 * turn);
+            I("addq", imm(2 * turn), "%rcx");
+            I("cmpq", "%rax", "%rcx");
+            I("jne", l + "_wide");
+            I("vzeroupper");
+            I("cmpq", "%rdx", "%rcx");
+            I("je", done);
+            if( op.iota_at >= 0 ) I("movdqu", iota, xn(op.iota_at));
+            put_label(narrow);
+            if( ! op.overlaps.empty() ) {                       // too near for 32 bytes: for 16?
+                cold(tight);
+                near(0, done);
+                if( op.down ) I("negq", "%rdx");
+                I("addq", "%rcx", "%rdx");
+                constants();
+                if( op.iota_at >= 0 ) I("movdqu", iota, xn(op.iota_at));
+                warm(narrow);
+            }
+        }
+
+        into = false;
+        emit(".p2align 5\n%s:\n", c(l));
+        into = true;
+        for( const auto& st : op.steps ) {
+            const std::string d = xn(st.dst);
+            const std::string m = st.base < 0 ? "" : std::to_string(st.number) + "(" + rn(homes[st.base], 8) + ",%rcx," + std::to_string(op.size) + ")";
+            if( st.op == "load" ) {
+                I(wider == 1 ? "movdqu" : wider == 2 ? "movq" : "movd", m, d);
+                const std::string with = st.sign ? d : xn(st.b);
+                for( std::size_t w = op.size; w < op.lane; w *= 2 ) I(w == 1 ? "punpcklbw" : w == 2 ? "punpcklwd" : "punpckldq", with, d);
+                if( st.sign && wider > 1 ) I(op.lane == 2 ? "psraw" : "psrad", imm(static_cast<long long>(8 * (op.lane - op.size))), d);
+            }
+            else if( st.op == "index" ) {
+                I("movq", "%rcx", d);
+                spread(d);
+                I(op.lane == 1 ? "paddb" : op.lane == 2 ? "paddw" : op.lane == 4 ? "paddd" : "paddq", xn(st.b), d);
+            }
+            else if( st.op == "cvtdq2ps" ) I("cvtdq2ps", xn(st.a), d);
+            else if( st.op == "store" ) {
+                if( wider == 1 ) { I("movdqu", xn(st.a), m); continue; }
+                if( st.a != st.dst ) I("movdqa", xn(st.a), d);
+                if( op.size == 1 ) {
+                    if( op.lane == 4 ) I("packssdw", d, d);
+                    I("packuswb", d, d);
+                }
+                else {
+                    if( op.size == 2 ) { I("pshuflw", "$8, " + d, d); I("pshufhw", "$8, " + d, d); }
+                    I("pshufd", "$8, " + d, d);
+                }
+                I(wider == 2 ? "movq" : "movd", d, m);
+            }
+            else {
+                if( st.a != st.dst ) I("movdqa", xn(st.a), d);
+                I(st.op, st.b >= 0 ? xn(st.b) : imm(st.number), d);
+            }
+        }
+        I("addq", imm(turn), "%rcx");
+        I("cmpq", "%rdx", "%rcx");
+        I("jne", l);
+        into = false;
+        emit("%s:\n", c(done));
+        into = true;
+        I("movq", "%rcx", "%rax");
         Entry d = make_result(op.type);
         put(RAX, d);
         vars[op.dst] = d;
@@ -2315,7 +3167,7 @@ public:
                 else              I("movq",   mem(s, at), "%rax");
                 store_reg(RAX, mem(d.off), d.slot_bytes);
             } else {
-                copy("%rbp", -s + at, "%rbp", -d.off, n);
+                copy(frame(), -s + at, frame(), -d.off, n);
             }
 
             vars[op.dst] = d;
@@ -2350,7 +3202,7 @@ public:
                 for( std::size_t k = 0; k < n; k += 8 )
                     I("movq", "$0", mem(s, at + static_cast<long>(k)));
             } else {
-                copy("%rbp", -var(op.value.text).off, "%rbp", -s + at, n);
+                copy(frame(), -var(op.value.text).off, frame(), -s + at, n);
             }
 
             vec_fill(op.loc, mem(s));
@@ -2577,6 +3429,8 @@ protected:
 
 public:
     using x86_64_linux::x86_64_linux;
+
+    void thread_op(thread_op_t op) override { codegen_interface_methods::thread_op(op); }
 
     void syscall_op(syscall_op_t) override {
         throw std::runtime_error("codegen: there is no `syscall` on Windows ('" + current
@@ -3238,7 +4092,7 @@ protected:
     }
 
     virtual void close_entry() {
-        I("mov", "x8", "#93");      // exit
+        I("mov", "x8", "#94");      // exit_group: the other threads end too
         I("svc", "#0");
     }
 
@@ -4062,6 +4916,7 @@ public:
 
         into = true;
         if( entry ) {
+            if( lse() == Lse::asks && uses_atomics() ) ask_lse();
             open_entry(frame);
         } else {
             I("stp", "x29", "x30", "[sp, #-16]!");
@@ -4354,6 +5209,146 @@ public:
         move_all(std::move(moves));
 
         system_call(parse_lit(op.number));
+
+        Entry d = make_result(make_ty(morgana_type::mi64));
+        put(0, d);
+        vars[op.dst] = d;
+    }
+
+    // ARMv8.1 does each operation in one instruction, and the first ARM64 don't have them.
+    enum class Lse { always, asks };
+    virtual Lse lse() const { return Lse::asks; }
+
+    // w<r> <- not zero if this processor has them. The entry of the program asked Linux.
+    virtual void has_lse(int r) {
+        I("adrp", xr(r), "__morgana_lse");
+        I("ldrb", wr(r), "[" + xr(r) + ", :lo12:__morgana_lse]");
+    }
+
+    bool uses_atomics() const {
+        for( const auto& it : prog->set )
+            if( auto* o = std::get_if<atomic_op_t>(&it); o && ! o->args.empty() && o->op != "load" && o->op != "store" ) return true;
+        return false;
+    }
+
+    // What the kernel leaves in the stack: argc, argv, 0, the environment, 0, and pairs that tell about the
+    // machine. The 16 is what the processor has, and its bit 8 these instructions. A library has no entry:
+    // it stays with 0, and with the loops, that work in all.
+    virtual void ask_lse() {
+        emit(".comm __morgana_lse, 1, 1\n.hidden __morgana_lse\n"
+             "ldr x9, [sp]\n"
+             "add x10, sp, #16\n"
+             "add x10, x10, x9, lsl #3\n"
+             ".LSEa: ldr x9, [x10], #8\n"
+             "cbnz x9, .LSEa\n"
+             ".LSEb: ldp x9, x11, [x10], #16\n"
+             "cbz x9, .LSEc\n"
+             "cmp x9, #16\n"
+             "b.ne .LSEb\n"
+             "ubfx x11, x11, #8, #1\n"
+             "adrp x9, __morgana_lse\n"
+             "strb w11, [x9, :lo12:__morgana_lse]\n"
+             ".LSEc:\n");
+    }
+
+    // The address in x0 and the values in x1 and x2. ldaxr / stlxr and ldar / stlr are in every ARM64,
+    // and among them they are seen in one order by all the cores. The `a` is who acquires, the `l` who
+    // releases, and the monotonic ones have none.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { I("dmb", op.order == "acquire" ? "ishld" : "ish"); return; }
+        if( op.op == "pause" ) { I("yield"); return; }
+
+        std::vector<Move> moves;
+        for( std::size_t k = 0; k < op.args.size(); k++ ) moves.push_back(move_of(static_cast<int>(k), op.args[k]));
+        move_all(std::move(moves));
+
+        const std::size_t n = size_of(op.type);
+        const std::string s = n == 1 ? "b" : n == 2 ? "h" : "";
+        auto r = [&](int k) { return n == 8 ? xr(k) : wr(k); };
+        const std::string label = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+
+        const std::string how = std::string(op.acquires() ? "a" : "") + (op.releases() ? "l" : "") + s;
+        const std::string ld = (op.acquires() ? "ldaxr" : "ldxr") + s, st = (op.releases() ? "stlxr" : "stxr") + s;
+
+        if( op.op == "store" )     { I((op.releases() ? "stlr" : "str") + s, r(1), "[x0]"); return; }
+        if( op.op == "load" ) {
+            I((op.acquires() ? "ldar" : "ldr") + s, r(3), "[x0]");
+            Entry d = make_result(op.type);
+            put(3, d);
+            vars[op.dst] = d;
+            return;
+        }
+
+        const bool asks = lse() == Lse::asks;
+        if( asks ) { has_lse(6); I("cbz", "w6", label + "o"); }
+        emit(".arch_extension lse\n");
+        if( op.op == "add" )       I("ldadd" + how, r(1), r(3), "[x0]");
+        else if( op.op == "sub" )  { I("neg", r(4), r(1)); I("ldadd" + how, r(4), r(3), "[x0]"); }
+        else if( op.op == "and" )  { I("mvn", r(4), r(1)); I("ldclr" + how, r(4), r(3), "[x0]"); }
+        else if( op.op == "or" )   I("ldset" + how, r(1), r(3), "[x0]");
+        else if( op.op == "xor" )  I("ldeor" + how, r(1), r(3), "[x0]");
+        else if( op.op == "swap" ) I("swp" + how, r(1), r(3), "[x0]");
+        else                       { I("mov", r(3), r(1)); I("cas" + how, r(3), r(2), "[x0]"); }
+        if( asks ) { I("b", label + "d"); put_label(label + "o"); }
+
+        if(! asks ) {}
+        else if( op.op == "cas" ) {
+            if( n < 4 ) I(n == 1 ? "uxtb" : "uxth", "w1", "w1");
+            put_label(label);
+            I(ld, r(3), "[x0]");
+            I("cmp", r(3), r(1));
+            I("b.ne", label + "e");
+            I(st, "w5", r(2), "[x0]");
+            I("cbnz", "w5", label);
+            put_label(label + "e");
+        } else {
+            put_label(label);
+            I(ld, r(3), "[x0]");
+            if( op.op != "swap" ) I(op.op == "or" ? "orr" : op.op == "xor" ? "eor" : op.op, r(4), r(3), r(1));
+            I(st, "w5", r(op.op == "swap" ? 1 : 4), "[x0]");
+            I("cbnz", "w5", label);
+        }
+        if( asks ) put_label(label + "d");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        put(3, d);
+        vars[op.dst] = d;
+    }
+
+    virtual bool linux_kernel() const { return true; }
+
+    // clone and exit go straight to the kernel. What the new thread needs is left in its stack: when it
+    // wakes up it has no frame, and none of this function's variables.
+    void thread_op(thread_op_t op) override {
+        if(! linux_kernel() ) { codegen_interface_methods::thread_op(op); return; }
+
+        std::vector<Move> moves;
+        if( op.op == "end" ) {
+            for( int k = 0; k < 2; k++ ) moves.push_back(move_of(k, op.args[static_cast<std::size_t>(k)]));
+            move_all(std::move(moves));
+            system_call(215);
+            I("mov", "x0", "xzr");
+            system_call(93);
+            return;
+        }
+        static const int ARG[5] = { 3, 4, 1, 0, 2 };            // function, argument, stack, flags, id
+        for( std::size_t k = 0; k < 5; k++ ) moves.push_back(move_of(ARG[k], op.args[k]));
+        move_all(std::move(moves));
+
+        const std::string old = ".LTH" + std::to_string(func) + "_" + std::to_string(pc);
+        I("stp", "x3", "x4", "[x1, #-16]!");
+        I("mov", "x4", "x2");
+        I("mov", "x3", "xzr");
+        system_call(220);
+        I("cbnz", "x0", old);
+        I("mov", "x29", "xzr");
+        I("mov", "x30", "xzr");
+        I("ldp", "x1", "x0", "[sp], #16");
+        I("blr", "x1");
+        I("mov", "x0", "xzr");
+        system_call(93);
+        put_label(old);
 
         Entry d = make_result(make_ty(morgana_type::mi64));
         put(0, d);
@@ -4752,6 +5747,16 @@ class aarch64_windows : public aarch64_linux {
     std::string rdata;      // strings of the current function
 
 protected:
+    bool linux_kernel() const override { return false; }
+
+    // In the page that Windows shares with every program, the table that IsProcessorFeaturePresent reads:
+    // the byte 34 is PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE. A DLL can look too.
+    void ask_lse() override {}
+    void has_lse(int r) override {
+        load_imm(r, 0x7FFE0000 + 0x274 + 34);
+        I("ldrb", wr(r), "[" + xr(r) + "]");
+    }
+
     void open_symbol(const std::string& name) override {
         const char* id = c(name);
         emit(".text\n"
@@ -5017,6 +6022,9 @@ class aarch64_darwin : public aarch64_linux {
     std::string cdata;      // strings of the current function
 
 protected:
+    bool linux_kernel() const override { return false; }
+    Lse lse() const override { return Lse::always; }            // since the M1
+
     std::string sym(const std::string& name) const override { return "_" + name; }
 
     void open_symbol(const std::string& name) override {
@@ -5278,6 +6286,8 @@ private:
     std::unordered_map<std::string, Entry>                    vars;      // reset at every function
     std::unordered_map<std::string, std::string>              fn_alias;  // `move g, f` where f is a function
     std::unordered_set<std::string>                           externs;
+    long                                                      frame_text[4] = { -1, -1, -1, -1 };   // where the prologue makes the frame
+    bool                                                      any_stack = false;   // parameters on the stack
     std::unordered_map<std::string, int>                      strings;   // literal bytes -> .LS<n>
     std::unordered_map<std::string, std::vector<std::size_t>> fn_sigs;   // parameter sizes on the wire
     int nstrings = 0;
@@ -5866,6 +6876,8 @@ private:
                 break;
             }
             case Loc::Space::mem:
+                // the first 64 ports are also instructions: 1 cycle, not 2
+                if( l.addr + k >= 0x20 && l.addr + k < 0x60 ) { I("in", rg(dst), num(static_cast<long long>(l.addr + k) - 0x20)); break; }
                 I("lds", rg(dst), num(static_cast<long long>(l.addr) + static_cast<long long>(k)));
                 break;
             case Loc::Space::io:
@@ -5885,6 +6897,7 @@ private:
                 break;
             }
             case Loc::Space::mem:
+                if( l.addr + k >= 0x20 && l.addr + k < 0x60 ) { I("out", num(static_cast<long long>(l.addr + k) - 0x20), rg(src)); break; }
                 I("sts", num(static_cast<long long>(l.addr) + static_cast<long long>(k)), rg(src));
                 break;
             case Loc::Space::io:
@@ -5923,15 +6936,53 @@ private:
         bool old = into;
         into = false;
 
+        // the time of the stdlib's HAL: a program that declares one of these has the counter, in which
+        // the timer 0 adds one each 256 of its ticks
+        const bool clock = externs.count("__carla_avr_ticks") || externs.count("__carla_avr_overflows");
+
         emit(".section .vectors,\"ax\",@progbits\n"
              ".global __vectors\n"
              "__vectors:\n"
              "jmp %s\n"
-             ".rept 25\n"
+             ".rept 15\n"
+             "jmp __bad_interrupt\n"
+             ".endr\n"
+             "jmp %s\n"
+             ".rept 9\n"
              "jmp __bad_interrupt\n"
              ".endr\n"
              ".weak __bad_interrupt\n\n",
-             entry_id);
+             entry_id, clock ? "__carla_avr_timer" : "__bad_interrupt");
+
+        if( clock )
+            emit(".section .data\n"
+                 "__carla_avr_count: .long 0\n"
+                 ".section .text.__carla_avr_timer,\"ax\",@progbits\n"
+                 "__carla_avr_timer:\n"
+                 "\tpush r24\n\tin r24, 0x3f\n\tpush r24\n"
+                 "\tlds r24, __carla_avr_count\n\tsubi r24, 0xFF\n\tsts __carla_avr_count, r24\n"
+                 "\tlds r24, __carla_avr_count+1\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+1, r24\n"
+                 "\tlds r24, __carla_avr_count+2\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+2, r24\n"
+                 "\tlds r24, __carla_avr_count+3\n\tsbci r24, 0xFF\n\tsts __carla_avr_count+3, r24\n"
+                 "\tpop r24\n\tout 0x3f, r24\n\tpop r24\n\treti\n"
+                 // uint32: how many times the timer went round
+                 "__carla_avr_overflows:\n"
+                 "\tin r18, 0x3f\n\tcli\n"
+                 "\tlds r22, __carla_avr_count\n\tlds r23, __carla_avr_count+1\n"
+                 "\tlds r24, __carla_avr_count+2\n\tlds r25, __carla_avr_count+3\n"
+                 "\tout 0x3f, r18\n\tret\n"
+                 // uint32: its ticks, with the ones of a round that the interrupt still has to add
+                 "__carla_avr_ticks:\n"
+                 "\tin r18, 0x3f\n\tcli\n"
+                 "\tin r22, 0x26\n"
+                 "\tlds r23, __carla_avr_count\n\tlds r24, __carla_avr_count+1\n\tlds r25, __carla_avr_count+2\n"
+                 "\tsbis 0x15, 0\n\trjmp 1f\n\tcpi r22, 0xFF\n\tbreq 1f\n"
+                 "\tsubi r23, 0xFF\n\tsbci r24, 0xFF\n\tsbci r25, 0xFF\n"
+                 "1:\tout 0x3f, r18\n\tret\n\n");
+
+        // void (uint16 n): 4n cycles
+        if( externs.count("__carla_avr_wait") )
+            emit(".section .text.__carla_avr_wait,\"ax\",@progbits\n__carla_avr_wait:\n\tsbiw r24, 1\n\tbrne __carla_avr_wait\n\tret\n\n");
 
         into = old;
     }
@@ -6002,12 +7053,13 @@ public:
         if( is_entry ) emit_vectors(id);
 
         into = false;
-        emit(".text\n"
+        // its own section: the linker leaves out the ones that nobody calls
+        emit(".section .text.%s,\"ax\",@progbits\n"
              ".globl %s\n"
              ".type %s, @function\n"
              "%s:\n"
              ".LFP%d:\n",
-             repeat3(id),
+             id, repeat3(id),
              func);
 
         into = true;
@@ -6037,12 +7089,15 @@ public:
             I("cpc", "r27", "r16");
             I("brne", cp);
         } else {
+            frame_text[0] = std::ftell(output);
             I("push", "r28");
             I("push", "r29");
+            frame_text[1] = std::ftell(output);
             for( int r : pushed_pairs ) { I("push", rg(r)); I("push", rg(r + 1)); }
         }
 
         // Y = SP; Y -= frame; SP = Y   (slots live at Y+1 .. Y+frame)
+        frame_text[2] = std::ftell(output);
         I("in", "r28", "0x3d");
         I("in", "r29", "0x3e");
         I("subi", "r28", "lo8(.LFRAME" + f + ")");
@@ -6052,6 +7107,7 @@ public:
         I("out", "0x3e", "r29");
         I("out", "0x3f", "r0");
         I("out", "0x3d", "r28");
+        frame_text[3] = std::ftell(output);
 
         fn_ret  = prologue.ret;
         fn_sret = is_tuple(fn_ret);
@@ -6075,7 +7131,7 @@ public:
             param_slots.push_back(make_slot(prologue.params[k], static_cast<int>(k)));
 
         // parameters that arrive in registers
-        bool any_stack = false;
+        any_stack = false;
 
         for( std::size_t k = 0; k < prologue.params.size(); k++ ) {
             const ArgLoc& a = plan[idx + k];
@@ -6129,6 +7185,18 @@ public:
         const char *id = c(current);
         const std::size_t frame = normalized_stacksz();
 
+        // nothing in the frame: Y isn't used, and what made it is taken out (pins, registers: the
+        // functions of a HAL are 2 or 3 instructions)
+        const bool bare = current != entrypoint && frame == 0 && !any_stack && frame_text[0] >= 0;
+        if( bare ) {
+            const long end = std::ftell(output);
+            for( int k = 0; k < 4; k += 2 ) {
+                std::fseek(output, frame_text[k], SEEK_SET);
+                for( long at = frame_text[k]; at < frame_text[k + 1]; at++ ) std::fputc('\n', output);
+            }
+            std::fseek(output, end, SEEK_SET);
+        }
+
         into = false;
         emit(".set .LFRAME%d, %zu\n", func,  frame);
         emit(".LFE%d:\n", func);
@@ -6148,14 +7216,18 @@ public:
                 I("sbci", "r29", num((c16 >> 8) & 0xFF));
             }
 
-            I("in", "r0", "0x3f");
-            I("cli");
-            I("out", "0x3e", "r29");
-            I("out", "0x3f", "r0");
-            I("out", "0x3d", "r28");
+            if(! bare ) {
+                I("in", "r0", "0x3f");
+                I("cli");
+                I("out", "0x3e", "r29");
+                I("out", "0x3f", "r0");
+                I("out", "0x3d", "r28");
+            }
             for( auto it = pushed_pairs.rbegin(); it != pushed_pairs.rend(); ++it ) { I("pop", rg(*it + 1)); I("pop", rg(*it)); }
-            I("pop", "r29");
-            I("pop", "r28");
+            if(! bare ) {
+                I("pop", "r29");
+                I("pop", "r28");
+            }
             I("ret");
         }
 
@@ -6361,6 +7433,76 @@ public:
         }
 
         I("jmp", ".LFE" + std::to_string(func));
+    }
+
+    // One bit of the first 32 registers, when nobody wants what was there: the hardware also changes them, and
+    // only `sbi` and `cbi` can't be cut by it. A 1 written in PINx turns over the bit of PORTx, 2 further.
+    bool one_instruction(const atomic_op_t& op) {
+        if( ! op.dst.empty() || size_of(op.type) != 1 || op.args.size() != 2 || ! op.args[0].literal || ! op.args[1].literal ) return false;
+        long long port = parse_lit(op.args[0].text) - 0x20;
+        const unsigned v = static_cast<unsigned>(parse_lit(op.args[1].text)) & 0xFF, bits = op.op == "and" ? ~v & 0xFF : v;
+        if( port < 0 || port > 0x1F || ! bits || (bits & (bits - 1)) ) return false;
+
+        const char* mn = op.op == "or" ? "sbi" : op.op == "and" ? "cbi" : nullptr;
+        if( op.op == "xor" && (port == 0x05 || port == 0x08 || port == 0x0B) ) { mn = "sbi"; port -= 2; }
+        if(! mn ) return false;
+
+        long long bit = 0;
+        while( !(bits >> bit & 1) ) bit++;
+        I(mn, num(port), num(bit));
+        return true;
+    }
+
+    // There is one core, so it's enough that no interrupt comes in the middle. The address in X, the
+    // values from r18 (and r22, in `cas`), SREG in r0; the old bytes take the place of the first value.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) return;
+        if( op.op == "pause" ) { I("nop"); return; }
+
+        const std::size_t n = size_of(op.type);
+        if( one_instruction(op) ) return;
+        if( op.op == "cas" && n > 4 )
+            throw std::runtime_error("codegen: `atomic cas` of avr_atmega328p goes up to 32 bits");
+        if( op.args.size() > 2 ) load_operand_bytes(22, n, op.args[2]);
+        if( op.args.size() > 1 ) load_operand_bytes(18, n, op.args[1]);
+        load_operand_bytes(26, 2, op.args[0]);
+
+        const bool single = n == 1 && (op.op == "load" || op.op == "store");
+        if(! single ) { I("in", "r0", "0x3F"); I("cli"); }
+        if( op.op == "cas" ) {
+            const std::string other = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            for( std::size_t k = 0; k < n; k++ ) {
+                I("ld", "r30", "X+");
+                I(k ? "cpc" : "cp", "r30", rk(18, k));
+                I("mov", rk(18, k), "r30");
+            }
+            I("brne", other);
+            for( std::size_t k = n; k-- > 0; ) I("st", "-X", rk(22, k));
+            into = false; emit("%s:\n", other.c_str()); into = true;
+        } else {
+            static const std::unordered_map<std::string, std::pair<const char*, const char*>> mn = {
+                { "add", { "add", "adc" } }, { "sub", { "sub", "sbc" } }, { "and", { "and", "and" } },
+                { "or", { "or", "or" } }, { "xor", { "eor", "eor" } },
+            };
+            for( std::size_t k = 0; k < n; k++ ) {
+                if( op.op == "load" )  { I("ld", rk(18, k), "X+"); continue; }
+                if( op.op == "store" ) { I("st", "X+", rk(18, k)); continue; }
+                I("ld", "r30", "X");
+                if( op.op == "swap" ) I("mov", "r31", rk(18, k));
+                else {
+                    I("mov", "r31", "r30");
+                    I(k ? mn.at(op.op).second : mn.at(op.op).first, "r31", rk(18, k));
+                }
+                I("st", "X+", "r31");
+                I("mov", rk(18, k), "r30");
+            }
+        }
+        if(! single ) I("out", "0x3F", "r0");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        store_slot_bytes(18, d.slot_bytes, d.off);
+        vars[op.dst] = d;
     }
 
     void syscall_op(syscall_op_t) override {
@@ -6780,6 +7922,32 @@ public:
 
     void loc_set_op(loc_set_op_t op) override {
         const std::size_t N = loc_bytes(op.loc);
+
+        // a value known now is a mask: one bit of the first ports is `sbi` or `cbi`, 2 cycles that
+        // an interrupt can't split
+        if( op.value.literal && op.loc.space != Loc::Space::reg ) {
+            const std::uint64_t field = width_mask(op.width) << op.lo;
+            const std::uint64_t ones  = (static_cast<std::uint64_t>(parse_lit(op.value.text)) & width_mask(op.width)) << op.lo;
+            // the ports are also memory, 0x20 further
+            const std::uint64_t port  = op.loc.space == Loc::Space::io ? op.loc.addr
+                                      : op.loc.space == Loc::Space::mem ? op.loc.addr - 0x20 : 0x40;
+            if( N == 1 && op.width == 1 && port < 0x20 ) {
+                I(ones ? "sbi" : "cbi", num(port), num(op.lo));
+                return;
+            }
+            for( std::size_t k = 0; k < N; k++ ) {
+                const std::uint64_t mask = field >> (8 * k) & 0xFF, bits = ones >> (8 * k) & 0xFF;
+                if(! mask ) continue;
+                if( mask != 0xFF ) loc_rd(26, op.loc, k);
+                if( mask == 0xFF ) I("ldi", "r26", num(bits));
+                else {
+                    if( bits != mask ) I("andi", "r26", num(~mask & 0xFF));
+                    if( bits )         I("ori", "r26", num(bits));
+                }
+                loc_wr(26, op.loc, k);
+            }
+            return;
+        }
 
         // r18.. <- (value & width_mask) << lo
         load_operand_bytes(18, N, op.value);
@@ -7898,14 +9066,16 @@ public:
         const char *id = c(current);
         const std::string frame = ".LFRAME" + std::to_string(func);
 
+        // Only the entry is global: the ROM's linker scripts set the address of 2000 names (write, read,
+        // memcpy, strlen...) and win over a global function, and the IDF has its own uart_flush and such.
         into = false;
+        if( current == "app_main" ) emit(".globl %s\n", id);
         emit(".text\n"
              ".balign 4\n"
-             ".globl %s\n"
              ".type %s, @function\n"
              "%s:\n"
              ".LFP%d:\n",
-             repeat3(id),
+             repeat2(id),
              func);
 
         into = true;
@@ -8129,6 +9299,13 @@ public:
             return;
         }
 
+        if( ! op.value.literal && is_tuple(op.type) && ! var(op.value.text).addr ) {
+            if( op.via_lea ) lea(ADR, p.off);
+            else             load_word(ADR, p);
+            copy("a15", var(op.value.text).off, "a4", 0, size_of(op.type), align_of(op.type));
+            return;
+        }
+
         const R v = in(ACC, op.value);
 
         if( op.via_lea ) { lea(ADR, p.off); st(v, size_of(op.type), "a4", 0); }
@@ -8211,6 +9388,41 @@ public:
 
         Entry d = make_result(make_ty(morgana_type::mptr));   // 32-bit result
         store_slot(ACC, d, 4);
+        vars[op.dst] = d;
+    }
+
+    // s32c1i stores when the memory has what is in SCOMPARE1, and gives what it had: it only works on 32
+    // bits, of the internal RAM. a2 is the address, a3 and a4 the values.
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { I("memw"); return; }
+        if( op.op == "pause" ) { I("nop"); return; }
+        if( size_of(op.type) != 4 )
+            throw std::runtime_error("codegen: the atomic operations of xtensa_lx7 are of 32 bits, not of " + type_name(op.type));
+
+        static const R ARG[3] = { A2, A3, A4 };
+        for( std::size_t k = op.args.size(); k-- > 0; ) load_operand(ARG[k], op.args[k]);
+
+        R out = A5;
+        if( op.releases() ) I("memw");
+        if( op.op == "load" )       I("l32i", "a5", "a2", "0");
+        else if( op.op == "store" ) I("s32i", "a3", "a2", "0");
+        else if( op.op == "cas" )   { I("wsr.scompare1", "a3"); I("s32c1i", "a4", "a2", "0"); out = A4; }
+        else {
+            const std::string label = ".LAT" + std::to_string(func) + "_" + std::to_string(pc);
+            I("l32i", "a4", "a2", "0");
+            into = false; emit("%s:\n", c(label)); into = true;
+            I("mov", "a5", "a4");
+            I("wsr.scompare1", "a5");
+            if( op.op == "swap" ) I("mov", "a4", "a3");
+            else                  I(op.op, "a4", "a5", "a3");
+            I("s32c1i", "a4", "a2", "0");
+            I("bne", "a4", "a5", label);
+        }
+        if( op.acquires() ) I("memw");
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(op.type);
+        store_slot(out, d, d.slot_bytes);
         vars[op.dst] = d;
     }
 
@@ -9484,10 +10696,10 @@ private:
         return coerce(r, e.type, target_ty);
     }
 
-    void emit_memcpy(const std::string& dst_ptr, const std::string& src_ptr, std::size_t bytes) {
+    void emit_memcpy(const std::string& dst_ptr, const std::string& src_ptr, std::size_t bytes, bool forced = false) {
         if( bytes == 0 ) return;
         emit_inst("call void @llvm.memcpy.p0.p0.i64(ptr " + dst_ptr + ", ptr " + src_ptr
-                  + ", i64 " + std::to_string(bytes) + ", i1 false)");
+                  + ", i64 " + std::to_string(bytes) + (forced ? ", i1 true)" : ", i1 false)"));
     }
 
     void call_common(const std::string& dst, const Ty& ret, const std::vector<Operand>& args,
@@ -9693,7 +10905,9 @@ public:
         std::string ret_str = (is_void(fn_ret) || fn_sret) ? "void" : abi_ty(fn_ret);
         // Without a libc the entry is where the kernel jumps, with %rsp aligned to 16 and not as
         // after a `call` (16 + 8): realign it, or the first movaps on the stack faults.
-        const std::string attrs = current == entrypoint && larch.arch == "x86_64" ? " alignstack(16)" : "";
+        // nobuiltin: a function of the program named `labs` or `puts` isn't the C one that opt knows.
+        const std::string attrs = std::string(" nobuiltin")
+                                + (current == entrypoint && larch.arch == "x86_64" ? " alignstack(16)" : "");
         fn_header = "define " + ret_str + " @" + llvm_ident(current) + "(" + pstr + ")" + attrs + " {\nentry:\n";
     }
 
@@ -9839,11 +11053,11 @@ public:
 
         Entry d = make_slot(op.type);
         if( is_tuple(op.type) ) {
-            emit_memcpy(d.ptr, p, d.slot_bytes);
+            emit_memcpy(d.ptr, p, d.slot_bytes, op.forced);
         } else {
             std::string lty = llvm_ty(op.type);
             std::string v = next_tmp();
-            emit_inst(v + " = load " + lty + ", ptr " + p + ", align " + std::to_string(align_of(op.type)));
+            emit_inst(v + (op.forced ? " = load volatile " : " = load ") + lty + ", ptr " + p + ", align " + std::to_string(align_of(op.type)));
             emit_inst("store " + lty + " " + v + ", ptr " + d.ptr + ", align " + std::to_string(align_of(op.type)));
         }
         vars[op.dst] = d;
@@ -9877,12 +11091,12 @@ public:
 
         if( is_tuple(op.type) && !op.value.literal ) {
             const Entry& s = var(op.value.text);
-            emit_memcpy(dst_p, s.ptr, size_of(op.type));
+            emit_memcpy(dst_p, s.ptr, size_of(op.type), op.forced);
             return;
         }
 
         std::string v = eval_operand(op.value, op.type);
-        emit_inst("store " + llvm_ty(op.type) + " " + v + ", ptr " + dst_p
+        emit_inst((op.forced ? "store volatile " : "store ") + llvm_ty(op.type) + " " + v + ", ptr " + dst_p
                   + ", align " + std::to_string(align_of(op.type)));
     }
 
@@ -9977,6 +11191,75 @@ public:
         }
         cons += std::string(a.clob) + ",~{memory}";
         return std::string(result ? "i64" : "void") + " asm sideeffect \"" + a.insn + "\", \"" + cons + "\"(" + list + ")";
+    }
+
+    void atomic_op(atomic_op_t op) override {
+        if( op.op == "fence" ) { emit_inst("fence " + op.order); return; }
+        if( op.op == "pause" ) {
+            const char* hint = larch.arch == "x86_64" ? "pause" : larch.arch == "aarch64" ? "yield" : "nop";
+            emit_inst(std::string("call void asm sideeffect \"") + hint + "\", \"\"()");
+            return;
+        }
+        const std::size_t n = size_of(op.type);
+        if( n > static_cast<std::size_t>(word) && larch.core && ! larch.linux_os() )
+            throw std::runtime_error("codegen: this core has no atomic operations of more than 32 bits");
+
+        const Ty type = make_ty(n == 1 ? morgana_type::mi8 : n == 2 ? morgana_type::mi16 : n == 4 ? morgana_type::mi32 : morgana_type::mi64);
+        const std::string it = "i" + std::to_string(n * 8), align = ", align " + std::to_string(n);
+        const std::string at = eval_operand(op.args[0], make_ty(morgana_type::mptr));
+        std::vector<std::string> v;
+        for( std::size_t k = 1; k < op.args.size(); k++ ) v.push_back(eval_operand(op.args[k], type));
+
+        if( op.op == "store" ) { emit_inst("store atomic " + it + " " + v[0] + ", ptr " + at + " " + op.order + align); return; }
+
+        std::string res = next_tmp();
+        if( op.op == "load" ) emit_inst(res + " = load atomic " + it + ", ptr " + at + " " + op.order + align);
+        else if( op.op == "cas" ) {
+            const std::string fails = op.order == "release" ? "monotonic" : op.order == "acq_rel" ? "acquire" : op.order;
+            emit_inst(res + " = cmpxchg ptr " + at + ", " + it + " " + v[0] + ", " + it + " " + v[1] + " " + op.order + " " + fails + align);
+            const std::string old = next_tmp();
+            emit_inst(old + " = extractvalue { " + it + ", i1 } " + res + ", 0");
+            res = old;
+        }
+        else emit_inst(res + " = atomicrmw " + (op.op == "swap" ? "xchg" : op.op) + " ptr " + at + ", " + it + " " + v[0] + " " + op.order + align);
+
+        if( op.dst.empty() ) return;
+        Entry d = make_slot(op.type);
+        emit_inst("store " + it + " " + res + ", ptr " + d.ptr + align);
+        vars[op.dst] = d;
+    }
+
+    // clone and exit, as in x86_64-linux and aarch64-linux
+    void thread_op(thread_op_t op) override {
+        const bool x86 = larch.arch == "x86_64";
+        if(! larch.linux_os() || (! x86 && larch.arch != "aarch64") ) { codegen_interface_methods::thread_op(op); return; }
+
+        std::string list;
+        for( std::size_t k = 0; k < op.args.size(); k++ )
+            list += (k ? ", i64 " : "i64 ") + eval_operand(op.args[k], make_ty(morgana_type::mi64));
+
+        if(! x86 && op.op == "start" ) list += ", i64 " + eval_operand(op.args[4], make_ty(morgana_type::mi64));
+
+        // an `asm` leaves the registers of its inputs as they were
+        if( op.op == "end" ) {
+            emit_inst(std::string("call void asm sideeffect \"") + (x86
+                ? "movl $$11, %eax\\0Asyscall\\0Axorl %edi, %edi\\0Amovl $$60, %eax\\0Asyscall\\0Aud2\", \"{rdi},{rsi},~{rax},~{rcx},~{r11},~{memory}"
+                : "mov x8, #215\\0Asvc #0\\0Amov x0, xzr\\0Amov x8, #93\\0Asvc #0\", \"{x0},{x1},~{x8},~{memory}") + "\"(" + list + ")");
+            return;
+        }
+        const std::string res = next_tmp();
+        emit_inst(res + " = call i64 asm sideeffect \"" + (x86
+            ? "movq %r8, -16(%rsi)\\0Amovq %r9, -8(%rsi)\\0Asubq $$16, %rsi\\0Amovq %rdx, %r10\\0A"
+              "movl $$56, %eax\\0Asyscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Axorl %ebp, %ebp\\0Apopq %rax\\0Apopq %rdi\\0A"
+              "call *%rax\\0Axorl %edi, %edi\\0Amovl $$60, %eax\\0Asyscall\\0A1: addq $$16, %rsi\", "
+              "\"={rax},{r8},{r9},{rsi},{rdi},{rdx},~{rcx},~{r10},~{r11},~{memory}"
+            : "stp x3, x5, [x1, #-16]!\\0Amov x8, #220\\0Asvc #0\\0Acbnz x0, 1f\\0A"
+              "mov x29, xzr\\0Amov x30, xzr\\0Aldp x1, x0, [sp], #16\\0Ablr x1\\0Amov x0, xzr\\0Amov x8, #93\\0Asvc #0\\0A1: add x1, x1, #16\", "
+              "\"={x0},{x3},{x5},{x1},0,{x2},{x4},~{x8},~{memory}") + "\"(" + list + ")");
+
+        Entry d = make_slot(make_ty(morgana_type::mi64));
+        emit_inst("store i64 " + res + ", ptr " + d.ptr + ", align 8");
+        vars[op.dst] = d;
     }
 
     void syscall_op(syscall_op_t op) override {

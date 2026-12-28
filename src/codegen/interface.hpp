@@ -117,6 +117,36 @@ public:
         throw std::runtime_error("vsum is not supported by this target");
     }
 
+    virtual void vmap_op(vmap_op_t) {
+        throw std::runtime_error("vmap is not supported by this target");
+    }
+
+    virtual void vscan_op(vscan_op_t) {
+        throw std::runtime_error("vscan is not supported by this target");
+    }
+
+    virtual void vdiv_op(vdiv_op_t) {
+        throw std::runtime_error("vdiv is not supported by this target");
+    }
+
+    virtual void vshift_op(vshift_op_t) {
+        throw std::runtime_error("vshift is not supported by this target");
+    }
+
+    virtual void prefetch_op(prefetch_op_t) {}              // only a hint
+
+    virtual void vreverse_op(vreverse_op_t) {
+        throw std::runtime_error("vreverse is not supported by this target");
+    }
+
+    virtual void vtotal_op(vtotal_op_t) {
+        throw std::runtime_error("vtotal is not supported by this target");
+    }
+
+    virtual void vhigh_op(vhigh_op_t) {
+        throw std::runtime_error("vhigh is not supported by this target");
+    }
+
     /* tuples */
     virtual void extract_op(extract_op_t op) {
         throw std::runtime_error("extract is not supported by this target");

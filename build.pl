@@ -47,7 +47,7 @@ my %MODES = (
     cpp => {
         extension => qr/\.cpp$/,
         compiler  => "g++",
-        flags     => ["-std=gnu++20", "-O2", "-ggdb", "-fPIC", "-I.", "-Isrc/"],
+        flags     => ["-std=gnu++20", "-O2", "-ggdb", "-fno-var-tracking", "-fPIC", "-I.", "-Isrc/"],
         linker    => "g++",
         linkflags => ["-shared", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
         headers   => 0,
