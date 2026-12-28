@@ -117,6 +117,10 @@ public:
         throw std::runtime_error("vsum is not supported by this target");
     }
 
+    virtual void vlanes_op(vlanes_op_t) {
+        throw std::runtime_error("vlanes is not supported by this target");
+    }
+
     virtual void vmap_op(vmap_op_t) {
         throw std::runtime_error("vmap is not supported by this target");
     }

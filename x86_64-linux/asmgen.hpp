@@ -1358,7 +1358,7 @@ public:
 
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
                                     ir_passes::Options{ .casts = true, .unrolls = true, .vector_sums = true, .vector_scans = abi().vmap_registers > 0,
-                                                        .pairs = abi().vmap_registers > 0, .selects = true, .recursion = 100,
+                                                        .pairs = abi().vmap_registers > 0, .selects = true, .lanes = abi().vmap_registers > 0, .recursion = 100,
                                                         .vector_maps = abi().vmap_registers });
         prog = &ins;
     }
@@ -1516,7 +1516,7 @@ public:
                   && ! std::holds_alternative<struct ret_op>(i) && ! std::holds_alternative<struct label_op>(i) && ! std::holds_alternative<struct br_op>(i)
                   && ! std::holds_alternative<struct branch_op>(i) && ! std::holds_alternative<struct select_op>(i) && ! std::holds_alternative<struct str_op>(i)
                   && ! std::holds_alternative<struct destroyer_op>(i) && ! std::holds_alternative<struct syscall_op>(i) && ! std::holds_alternative<struct vsum_op>(i)
-                  && ! std::holds_alternative<struct vmap_op>(i) && ! std::holds_alternative<struct vtotal_op>(i) && ! std::holds_alternative<struct vscan_op>(i)
+                  && ! std::holds_alternative<struct vmap_op>(i) && ! std::holds_alternative<struct vlanes_op>(i) && ! std::holds_alternative<struct vtotal_op>(i) && ! std::holds_alternative<struct vscan_op>(i)
                   && ! std::holds_alternative<struct prefetch_op>(i) && ! std::holds_alternative<struct vreverse_op>(i) && ! std::holds_alternative<struct vshift_op>(i) && ! std::holds_alternative<struct vdiv_op>(i) && ! std::holds_alternative<struct vhigh_op>(i)
                   && ! std::holds_alternative<std::monostate>(i) ) return false;
         }
@@ -2727,6 +2727,206 @@ public:
     }
 
     // `map_vectors`: the loop of `op.steps`, that ends with the new index in rcx
+    // Every operand goes to the stack first. rcx: the index of the first lane, rdx: the limit, r8: where base[index] is
+    void vlanes_op(vlanes_op_t op) override {
+        const std::string l = ".LL" + std::to_string(func) + "_" + std::to_string(pc), done = l + "_done", out = l + "_out";
+        auto yn = [](int x) { return "%ymm" + std::to_string(x); };
+        auto all = [&](std::uint64_t v) {
+            std::string bytes;
+            for( std::size_t k = 0; k < 32; k++ ) bytes.push_back(static_cast<char>(v >> (8 * (k % 8))));
+            return data_label(bytes) + "(%rip)";
+        };
+        auto keep = [&](const Operand& o, std::size_t bytes) { const long at = alloca_bytes(bytes, 8); load_operand(RAX, o); I("movq", "%rax", mem(at)); return at; };
+
+        const long index = keep(op.index, 8), limit = keep(op.limit, 8), base = op.writes ? keep(op.base, 8) : 0;
+        std::vector<long> starts, slots;
+        for( const auto& t : op.totals ) starts.push_back(t.extreme ? keep(t.start, 8) : 0);
+        for( const auto& p : op.pool )   slots.push_back(p.fixed ? keep(p.value, 32) : 0);
+        for( std::size_t k = 0; k < op.totals.size(); k++ ) {
+            if( op.totals[k].extreme ) I("movq", mem(starts[k]), xn(op.totals[k].at));
+            else I("pxor", xn(op.totals[k].at), xn(op.totals[k].at));
+        }
+        I("movq", mem(index), "%rcx");
+        I("movq", mem(limit), "%rdx");
+        I("cmpq", "%rdx", "%rcx");                              // are there four turns?
+        I(op.equal ? (op.is_signed ? "jg" : "ja") : (op.is_signed ? "jge" : "jae"), done);
+        I("movq", "%rdx", "%rax");
+        I("subq", "%rcx", "%rax");
+        I("cmpq", op.equal ? "$3" : "$4", "%rax");
+        I("jb", done);
+        I("subq", op.equal ? "$3" : "$4", "%rdx");              // the last index that has them
+        with_avx2(done);
+        for( std::size_t k = 0; k < op.pool.size(); k++ ) if( op.pool[k].fixed ) {
+            I("vbroadcastsd", mem(slots[k]), "%ymm0");
+            I("vmovdqu", "%ymm0", mem(slots[k]));
+        }
+        for( const auto& t : op.totals ) if( t.extreme ) I("vpbroadcastq", xn(t.at), yn(t.at));
+        if( op.writes ) I("movq", mem(base), "%rsi");
+        const long window = op.writes ? alloca_bytes(32, 8) : 0;
+
+        auto src = [&](int r) {
+            if( r >= 0 ) return yn(r);
+            const auto k = static_cast<std::size_t>(-r - 1);
+            return op.pool[k].fixed ? mem(slots[k]) : all(op.pool[k].number);
+        };
+        auto first_lane = [&](int r, const char* to) {
+            if( r >= 0 ) { I("vmovq", xn(r), to); return; }
+            const auto k = static_cast<std::size_t>(-r - 1);
+            I("movq", op.pool[k].fixed ? mem(slots[k]) : all(op.pool[k].number), to);
+        };
+        auto place = [&](long long number) { return l + "_" + std::to_string(number); };
+        auto align = [&](const std::string& name) { into = false; emit(".p2align 5\n%s:\n", c(name)); into = true; };
+        // `bytes` from rax are read: not if the store of this group touches them
+        auto apart = [&](long long bytes) {
+            if( ! op.writes ) return;
+            I("leaq", std::to_string(bytes - 1) + "(%rax)", "%r10");
+            I("subq", "%r8", "%r10");
+            I("cmpq", imm(bytes + 31), "%r10");
+            I("jb", out);
+        };
+
+        std::vector<bool> of_floats(16, false);
+        bool counts = false;
+        for( const auto& st : op.steps ) counts |= st.op == "any";
+        if( counts ) { I("movl", "$64", "%edi"); I("movl", "$256", "%r9d"); }
+        align(l);
+        if( op.writes ) {
+            I("leaq", std::to_string(op.offset) + "(%rsi,%rcx,8)", "%r8");
+            bool gathers = false;
+            for( const auto& st : op.steps ) gathers |= st.op == "gather";
+            if( gathers ) {
+                I("vmovq", "%r8", "%xmm0");
+                I("vpbroadcastq", "%xmm0", "%ymm0");
+                I("vmovdqu", "%ymm0", mem(window));
+            }
+        }
+        for( const auto& st : op.steps ) {
+            const std::string& o = st.op;
+            if( o == "label" )      align(place(st.number));
+            else if( o == "jump" )  I("jmp", place(st.number));
+            else if( o == "any" ) {
+                I("vmovmskpd", yn(st.a), "%eax");
+                I("addl", "$1", "%edi");
+                I("popcntl", "%eax", "%r10d");
+                I("addq", "%r10", "%r9");
+                I("testl", "%eax", "%eax");
+                I("jnz", place(st.number));
+            }
+            else if( st.tests() ) {
+                static const std::unordered_map<std::string, std::pair<const char*, const char*>> cc = {
+                    { "eq", { "je", "jne" } },  { "ne", { "jne", "je" } },
+                    { "slt", { "jl", "jge" } }, { "sle", { "jle", "jg" } }, { "sgt", { "jg", "jle" } }, { "sge", { "jge", "jl" } },
+                    { "ult", { "jb", "jae" } }, { "ule", { "jbe", "ja" } }, { "ugt", { "ja", "jbe" } }, { "uge", { "jae", "jb" } } };
+                const auto& how = cc.at(o.substr(o.find(' ') + 1));
+                first_lane(st.a, "%rax");
+                first_lane(st.b, "%r10");
+                I("cmpq", "%r10", "%rax");
+                I(o[0] == 'i' ? how.first : how.second, place(st.number));
+            }
+            else if( o == "index" ) {
+                std::string bytes;
+                for( int k = 0; k < 4; k++ ) { bytes.push_back(static_cast<char>(k)); bytes.append(7, '\0'); }
+                I("vmovq", "%rcx", "%xmm0");
+                I("vpbroadcastq", "%xmm0", "%ymm0");
+                I("vpaddq", data_label(bytes) + "(%rip), %ymm0", yn(st.dst));
+            }
+            else if( o == "blend" )   I(st.a >= 0 && of_floats[static_cast<std::size_t>(st.a)] ? "vblendvpd" : "vpblendvb", yn(st.b) + ", " + src(st.a) + ", " + yn(st.c), yn(st.dst));
+            else if( o == "vmovdqu" ) { if( st.dst != st.a ) I(st.a >= 0 ? "vmovdqa" : "vmovdqu", src(st.a), yn(st.dst)); }
+            else if( o == "vpsllq" && st.number == 1 ) I("vpaddq", yn(st.a) + ", " + yn(st.a), yn(st.dst));
+            else if( o == "vpsllq" || o == "vpsrlq" ) I(o, imm(st.number) + ", " + yn(st.a), yn(st.dst));
+            else if( o == "vcmppd" )  I(o, imm(st.number) + ", " + src(st.b) + ", " + yn(st.a), yn(st.dst));
+            else if( o == "mul" ) {                             // the low 64 bits, with products of 32
+                I("vpsrlq", "$32, " + yn(st.a), "%ymm0");
+                I("vpmuludq", src(st.b) + ", %ymm0", "%ymm0");
+                if( st.b >= 0 ) I("vpsrlq", "$32, " + yn(st.b), "%ymm1");
+                else            { I("vmovdqu", src(st.b), "%ymm1"); I("vpsrlq", "$32, %ymm1", "%ymm1"); }
+                I("vpmuludq", "%ymm1, " + yn(st.a), "%ymm1");
+                I("vpaddq", "%ymm1, %ymm0", "%ymm0");
+                I("vpsllq", "$32, %ymm0", "%ymm0");
+                I("vpmuludq", src(st.b) + ", " + yn(st.a), "%ymm1");
+                I("vpaddq", "%ymm1, %ymm0", yn(st.dst));
+            }
+            else if( o == "unsigned" || o == "signed" ) {       // the two halves are exact, and only their sum is rounded
+                const bool sign = o == "signed";
+                I("vpsrlq", "$32, " + yn(st.a), "%ymm0");
+                I("vpxor", all(sign ? 0x4530000080000000ULL : 0x4530000000000000ULL) + ", %ymm0", "%ymm0");
+                I("vpblendd", "$0xaa, " + all(0x4330000000000000ULL) + ", " + yn(st.a), "%ymm1");
+                I("vsubpd", all(sign ? 0x4530000080100000ULL : 0x4530000000100000ULL) + ", %ymm0", "%ymm0");
+                I("vaddpd", "%ymm1, %ymm0", yn(st.dst));
+            }
+            else if( o == "load" )  { first_lane(st.a, "%rax"); apart(8);  I("vbroadcastsd", "(%rax)", yn(st.dst)); }
+            else if( o == "row" )   { first_lane(st.a, "%rax"); apart(32); I("vmovdqu", "(%rax)", yn(st.dst)); }
+            else if( o == "gather" ) {
+                if( op.writes ) {                               // address - r8 + 7 < 39, in any lane
+                    I("vpsubq", mem(window) + ", " + yn(st.a), "%ymm0");
+                    I("vpaddq", all(7) + ", %ymm0", "%ymm0");
+                    I("vpxor", all(1ULL << 63) + ", %ymm0", "%ymm0");
+                    I("vmovdqu", all((1ULL << 63) + 39), "%ymm1");
+                    I("vpcmpgtq", "%ymm0, %ymm1", "%ymm0");
+                    I("vptest", "%ymm0", "%ymm0");
+                    I("jnz", out);
+                }
+                I("vextracti128", "$1, " + yn(st.a), "%xmm1");
+                I("vmovq", xn(st.a), "%rax");
+                I("vpextrq", "$1, " + xn(st.a), "%r10");
+                I("vmovsd", "(%rax)", "%xmm0");
+                I("vmovhpd", "(%r10), %xmm0", "%xmm0");
+                I("vmovq", "%xmm1", "%rax");
+                I("vpextrq", "$1, %xmm1", "%r10");
+                I("vmovsd", "(%rax)", "%xmm1");
+                I("vmovhpd", "(%r10), %xmm1", "%xmm1");
+                I("vinsertf128", "$1, %xmm1, %ymm0", yn(st.dst));
+            }
+            else if( o == "store" ) I("vmovdqu", yn(st.a), "(%r8)");
+            else I(o, src(st.b) + ", " + yn(st.a), yn(st.dst));
+
+            if( st.writes() )                                   // there are two kinds of blend, and the wrong one takes longer
+                of_floats[static_cast<std::size_t>(st.dst)] = o.size() == 6 && o.substr(4) == "pd" ? true
+                    : o == "signed" || o == "unsigned" || ((o == "blend" || o == "vmovdqu") && st.a >= 0 && of_floats[static_cast<std::size_t>(st.a)]);
+        }
+        I("addq", "$4", "%rcx");
+        if( counts ) {                                          // rdi: turns of the loops inside, r9: lanes that were in them
+            I("leaq", "(%rdi,%rdi,2)", "%rax");                 // when it's less than one and a half, one by one is faster
+            I("leaq", "(%r9,%r9)", "%r10");
+            I("cmpq", "%rax", "%r10");
+            I("jb", out);
+        }
+        I("cmpq", "%rdx", "%rcx");
+        I(op.is_signed ? "jle" : "jbe", l);
+
+        put_label(out);
+        for( const auto& t : op.totals ) {                      // the lanes together, in the lowest
+            auto join = [&] {                                   // with xmm0
+                if(! t.extreme ) { I("vpaddq", "%xmm0, " + xn(t.at), xn(t.at)); return; }
+                I("vmovq", xn(t.at), "%rax");
+                I("vmovq", "%xmm0", "%r10");
+                I("cmpq", "%rax", "%r10");
+                I(t.extreme > 0 ? (t.sign ? "cmovg" : "cmova") : (t.sign ? "cmovl" : "cmovb"), "%r10", "%rax");
+                I("vmovq", "%rax", xn(t.at));
+            };
+            if( t.extreme ) {                                   // one by one
+                I("vextracti128", "$1, " + yn(t.at), "%xmm0");
+                I("vpextrq", "$1, " + xn(t.at), "%r11");
+                join();
+                I("vpunpckhqdq", "%xmm0, %xmm0", "%xmm0");
+                join();
+                I("vmovq", "%r11", "%xmm0");
+                join();
+                continue;
+            }
+            I("vextracti128", "$1, " + yn(t.at), "%xmm0");
+            join();
+            I("vpshufd", "$0x4e, " + xn(t.at), "%xmm0");
+            join();
+        }
+        I("vzeroupper");
+        put_label(done);
+        I("movq", "%rcx", "%rax");
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
     void vmap_op(vmap_op_t op) override {
         static constexpr R homes[] = { RSI, RDI, R8, R9, R10, R11 };
         const std::string l = ".LV" + std::to_string(func) + "_" + std::to_string(pc), done = l + "_end";

@@ -283,6 +283,14 @@ public:
             else if( auto* o = std::get_if<prefetch_op>(&it) ) read(i, o->src);
             else if( auto* o = std::get_if<vreverse_op>(&it) ) { read(i, o->low); read(i, o->high); result(o->dst, o->type); }
             else if( auto* o = std::get_if<vshift_op>(&it) ) { read(i, o->from); read(i, o->count); read(i, o->limit); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<vlanes_op>(&it) ) {
+                read(i, o->index); read(i, o->limit);
+                if( o->writes ) read(i, o->base);
+                for( const auto& p : o->pool )   if( p.fixed ) read(i, p.value);
+                for( const auto& t : o->totals ) if( t.extreme ) read(i, t.start);
+                is_call[i] = true;
+                result(o->dst, o->type);
+            }
             else if( auto* o = std::get_if<vmap_op>(&it) ) {         // the registers of a call are the backend's
                 read(i, o->index); read(i, o->limit);
                 if( o->extreme ) read(i, o->start);

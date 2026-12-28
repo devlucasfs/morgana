@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -63,6 +64,7 @@ struct Options {
     bool vector_scans = false;  // scan_vectors: the backend has `vscan_op`
     bool pairs       = false;   // pair_divisions and quick_divisions: `vdiv_op`, `vhigh_op` and `pipelined`
     bool selects     = true;    // select_values: the backend has `select_op`
+    bool lanes       = false;   // turn_lanes: the backend has `vlanes_op`
     std::size_t recursion   = 0;    // unfold_recursion: instructions it can add to a function
     std::size_t vector_maps = 0;    // map_vectors: the backend has `vmap_op`, with this many registers to lose
 };
@@ -111,6 +113,12 @@ inline void each_name(Instruction& ins, Callback<std::string> def, Callback<std:
             if( o.extreme ) operand(o.start);
             for( auto& b : o.bases )   operand(b);
             for( auto& x : o.scalars ) operand(x);
+        }
+        else if constexpr( std::is_same_v<T, vlanes_op> ) {
+            operand(o.index); operand(o.limit);
+            if( o.writes ) operand(o.base);
+            for( auto& p : o.pool )   if( p.fixed ) operand(p.value);
+            for( auto& t : o.totals ) if( t.extreme ) operand(t.start);
         }
         else if constexpr( std::is_same_v<T, select_op> ) { use(o.cond); operand(o.a); operand(o.b); }
         else {
@@ -216,8 +224,9 @@ inline void paste_call(Code& out, const call_op& call, const Code& body, const s
     if( gives && ! call.dst.empty() ) out.push_back(load_op{ call.dst, value });
 }
 
-inline Code inline_calls(Code code, const std::string& entrypoint) {
-    constexpr std::size_t max_callee = 24, max_caller = 1500;
+inline Code inline_calls(Code code, const std::string& entrypoint, bool lanes) {
+    // one that only makes numbers can be longer: its loop, inside the loop that calls it, is for `turn_lanes`
+    constexpr std::size_t max_callee = 24, max_numbers = 48, max_caller = 1500;
 
     std::unordered_map<std::string, Code> bodies;       // without prologue and epilogue
     std::unordered_map<std::string, int> seen;
@@ -227,14 +236,16 @@ inline Code inline_calls(Code code, const std::string& entrypoint) {
         for( const auto& p : pro.params ) ok &= scalar(p);
 
         std::size_t cost = 0;
+        bool numbers = lanes;
         for( std::size_t i = f.first + 1; i < f.last && ok; i++ ) {
             const auto& ins = code[i];
+            numbers &= ! opaque(ins) && ! std::holds_alternative<deref_op>(ins) && ! std::holds_alternative<storep_op>(ins) && ! std::holds_alternative<ptr_to_op>(ins);
             if( auto* c = std::get_if<call_op>(&ins) ) ok &= c->callee != pro.identifier;
             ok &= ! physical(ins) && ! std::holds_alternative<move_op>(ins);    // it can name a function
             cost += ! std::holds_alternative<load_op>(ins) && ! std::holds_alternative<label_op>(ins);
         }
         auto* names = std::get_if<destroyer_op>(&code[f.first + 1]);
-        ok &= cost <= max_callee && (pro.params.empty() || (names && names->args.size() == pro.params.size()));
+        ok &= cost <= (numbers ? max_numbers : max_callee) && (pro.params.empty() || (names && names->args.size() == pro.params.size()));
         if( ok ) bodies[pro.identifier] = Code(code.begin() + static_cast<long>(f.first), code.begin() + static_cast<long>(f.last));
         else     bodies.erase(pro.identifier);
     }
@@ -441,6 +452,7 @@ struct Shape {
         else if( auto* o = std::get_if<deref_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<select_op>(&ins) )  types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vmap_op>(&ins) )    types.emplace(o->dst, o->type);
+        else if( auto* o = std::get_if<vlanes_op>(&ins) )  types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vscan_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vdiv_op>(&ins) )    types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vhigh_op>(&ins) )   types.emplace(o->dst, o->type);
@@ -1575,7 +1587,7 @@ inline Code share_values(Code in) {
     for( auto& ins : in ) {
         if( std::holds_alternative<label_op>(ins) || opaque(ins) ) { have.clear(); continue; }
         if( auto* st = std::get_if<store_op>(&ins) ) { version[s.root(st->target)]++; continue; }
-        if( std::holds_alternative<storep_op>(ins) || std::holds_alternative<vmap_op>(ins) ) { memory++; continue; }
+        if( std::holds_alternative<storep_op>(ins) || std::holds_alternative<vmap_op>(ins) || std::holds_alternative<vlanes_op>(ins) ) { memory++; continue; }
 
         std::string k, dst;
         bool ok = true;
@@ -3202,6 +3214,746 @@ Code map_vectors(Code in, Size size_of, std::size_t registers) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Four turns of a loop that has loops inside, at the same time: one in each lane of 32 bytes.
+//
+//     while i < n { let x := i; let steps := 0; while x != 1 { ... steps++; } total += steps; i++; }
+//
+// The turns can't depend on each other: what they share is a total, or the biggest or the smallest. The body is
+// read once, from the top to the bottom. `mask` has the lanes that are at that place, and a jump that only some
+// of them take leaves them in `waiting`, until the label. The loops inside go on while there is a lane in them.
+//   - A value that is the same in all the lanes is `stride` 0: a jump on it is still a jump.
+//   - Each way through the body has its own values: they're only blended where two of them meet, if they're still read.
+//     In a loop inside, what goes around has a home, and there it waits for the other lanes too.
+//   - Memory is only touched where the four lanes are, so nothing is read that the program doesn't read. There can be
+//     one array written, a[i] of each turn: if something that is read is there, the group is given up before it writes.
+// ─────────────────────────────────────────────────────────────
+template<class Size>
+struct LaneMap {
+    Code& in;
+    const Shape& s;
+    Loop l;
+    Size size_of;
+    std::string tag;
+    Code before;
+
+    struct Fail {};
+    struct Val { int reg = 0; bool mask = false, inverted = false; std::optional<long long> stride; const binary_op* test = nullptr; int x = 0, y = 0; };
+    struct Jump { std::size_t from, to; };
+    static constexpr int full = -1, nobody = -2;
+
+    vlanes_op out;
+    std::vector<Loop> inner;
+    std::string i;
+    std::size_t leave_at = 0, step_at = 0;
+    const storep_op* write = nullptr;
+    std::unordered_map<std::string, std::string> base;                      // a copy that can be read from where it was
+    std::unordered_map<std::string, std::vector<std::size_t>> stores;       // of a variable, in this loop
+    std::unordered_map<std::size_t, std::unordered_set<std::string>> live;  // at a label
+    struct Total { std::string name; int extreme; bool sign; Ty type; };
+    std::vector<Total> totals;
+
+    using Values = std::unordered_map<std::string, Val>;
+    struct Split { int whole, test; bool inverted; };
+
+    // of each reading of the body, until two are the same
+    std::map<std::pair<std::size_t, std::string>, bool> mixed, next_mixed;  // at the top of a loop: its stride isn't the one it came with
+    std::unordered_set<std::size_t> uneven, next_uneven;                    // loops that the lanes leave at different turns
+    std::unordered_set<std::size_t> whole, next_whole;                      // labels where all of the lanes are
+    std::vector<Jump> jumps;
+
+    Values vals;
+    struct Waiting { int mask; Values vals; };
+    std::unordered_map<std::size_t, Waiting> waiting;                       // the lanes that jumped to a label, and what they have
+    std::map<std::pair<int, int>, Split> splits;                            // two masks that a test made of one
+    std::unordered_map<std::string, int> homes;                             // of the loop that is being read
+    std::unordered_map<std::string, Val> around;
+    int loop_mask = full;
+    int mask = full, regs = 0;
+
+    [[noreturn]] static void fail() { throw Fail{}; }
+    bool inside(std::size_t k) const { return k > l.first && k < l.last; }
+    const std::string& of(const std::string& n) const { auto b = base.find(n); return b == base.end() ? n : b->second; }
+    bool number(const Ty& t) const { return scalar(t) && size_of(t) == 8 && ! is_vec(t); }
+    static bool is_signed(const Ty& t) { return t.kind == morgana_type::mi64 || t.kind == morgana_type::mint; }
+    std::size_t label(const std::string& name) const { auto a = s.labels.find(name); if( a == s.labels.end() ) fail(); return a->second; }
+    const Loop* loop_of(std::size_t k) const { for( const auto& o : inner ) if( k >= o.first && k <= o.last ) return &o; return nullptr; }
+    bool is_total(const std::string& n) const { for( const auto& t : totals ) if( t.name == n ) return true; return false; }
+
+    // What the instruction reads, by the name of where it is
+    void reads_of(std::size_t k, Callback<std::string> f) const {
+        if( auto* st = std::get_if<store_op>(&in[k]) ) { if(! st->value.literal ) { std::string n = of(st->value.text); f(n); } return; }
+        each_name(in[k], [](std::string&) {}, [&](std::string& n) { std::string b = of(n); f(b); });
+    }
+
+    // ───────────── before the body is read ─────────────
+
+    void copies() {
+        std::unordered_map<std::string, std::size_t> last;
+        std::unordered_map<std::string, std::vector<std::size_t>> used;
+        for( std::size_t k = leave_at + 1; k < l.last; k++ ) {
+            if( auto* st = std::get_if<store_op>(&in[k]) ) { stores[st->target].push_back(k); if(! st->value.literal ) used[st->value.text].push_back(k); continue; }
+            each_name(in[k], [](std::string&) {}, [&](std::string& n) { used[n].push_back(k); });
+        }
+        for( std::size_t k = leave_at + 1; k < l.last; k++ ) {
+            std::string dst, src;
+            if( auto* o = std::get_if<load_op>(&in[k]) ) dst = o->dst, src = o->src;
+            else if( auto* c = std::get_if<cast_op>(&in[k]); c && number(c->from) && number(c->to) && ! is_float(c->from) && ! is_float(c->to) ) dst = c->dst, src = c->src;
+            else continue;
+            const std::string from = of(src);
+            const Loop* here = loop_of(k);
+            std::size_t end = k;
+            bool ok = true;
+            for( std::size_t u : used[dst] ) {
+                const Loop* there = loop_of(u);
+                ok &= u > k;
+                end = std::max(end, there != here && there ? there->last : u);
+                if( auto* o = std::get_if<load_op>(&in[u]) ) for( std::size_t v : used[o->dst] ) end = std::max(end, v);
+                if( auto* o = std::get_if<cast_op>(&in[u]) ) for( std::size_t v : used[o->dst] ) end = std::max(end, v);
+            }
+            if( auto w = stores.find(from); w != stores.end() ) for( std::size_t at : w->second ) ok &= at < k || at >= end;
+            if( ok ) base[dst] = from;
+        }
+    }
+
+    void liveness() {
+        std::unordered_set<std::string> now;
+        for( bool changed = true; changed; ) {
+            changed = false;
+            now.clear();
+            for( std::size_t k = l.last; k-- > leave_at + 1; ) {
+                if( auto* b = std::get_if<br_op>(&in[k]) ) { now = live[label(b->target)]; continue; }
+                if( auto* b = std::get_if<branch_op>(&in[k]) ) for( const auto& n : live[label(b->target)] ) now.insert(n);
+                if( auto* st = std::get_if<store_op>(&in[k]) ) now.erase(st->target);
+                else each_name(in[k], [&](std::string& n) { now.erase(n); }, [](std::string&) {});
+                reads_of(k, [&](std::string& n) { now.insert(n); });
+                if( std::holds_alternative<label_op>(in[k]) ) {
+                    auto& there = live[k];
+                    for( const auto& n : now ) changed |= there.insert(n).second;
+                }
+            }
+        }
+    }
+
+    const binary_op* maker(const std::string& name) const {
+        auto d = s.defs.find(name);
+        if( d == s.defs.end() || d->second.size() != 1 || ! inside(d->second[0]) ) return nullptr;
+        return std::get_if<binary_op>(&in[d->second[0]]);
+    }
+    std::string name_of(const Operand& o) const { return o.literal ? std::string() : of(o.text); }
+
+    bool from(const Operand& o, const std::string& array, int depth) const {     // is it an address in this array?
+        const std::string n = name_of(o);
+        if( n == array ) return true;
+        const auto* b = o.literal || depth > 6 ? nullptr : maker(n);
+        return b && (b->op == "add" || b->op == "sub") && (from(b->a, array, depth + 1) || from(b->b, array, depth + 1));
+    }
+
+    struct Line { std::string base; long long times = 0, constant = 0; };    // of the index
+    Line line(const Operand& o, int depth) const {
+        long long v = 0;
+        if( o.literal ) { if(! decimal(o, v) ) fail(); return { "", 0, v }; }
+        const std::string n = of(o.text);
+        if( n == i ) return { "", 1, 0 };
+        if( s.fixed_in(Operand{ n, false }, l) ) return { n, 0, 0 };
+        const auto* b = maker(n);
+        if(! b || depth > 6 || size_of(b->operand) != 8 || is_float(b->operand) ) fail();
+        if( b->op == "add" || b->op == "sub" ) {
+            Line x = line(b->a, depth + 1), y = line(b->b, depth + 1);
+            if( (! x.base.empty() && ! y.base.empty()) || (b->op == "sub" && ! y.base.empty()) ) fail();
+            const long long sign = b->op == "add" ? 1 : -1;
+            return { x.base + y.base, x.times + sign * y.times, x.constant + sign * y.constant };
+        }
+        if( b->op == "mul" || b->op == "shl" ) {
+            if(! b->b.literal || ! decimal(b->b, v) || v < 0 || v > (b->op == "shl" ? 12 : 4096) ) fail();
+            if( b->op == "shl" ) v = 1LL << v;
+            const Line x = line(b->a, depth + 1);
+            if(! x.base.empty() || x.constant > (1LL << 40) || x.constant < -(1LL << 40) ) fail();
+            return { "", x.times * v, x.constant * v };
+        }
+        fail();
+    }
+
+    // The variables that come from outside: the index, and what all the turns make together
+    void shared() {
+        for( const auto& [name, at] : stores ) {
+            auto a = s.allocs.find(name);
+            if( a == s.allocs.end() || ! s.plain(name) || ! number(a->second) ) fail();
+            if( inside(s.defs.at(name).front()) ) {                 // of one turn
+                if( s.defs.at(name).front() <= leave_at ) fail();
+                continue;
+            }
+            if( at.size() != 1 ) fail();
+            const auto& st = std::get<store_op>(in[at[0]]);
+            std::vector<std::size_t> read;
+            for( std::size_t k = leave_at + 1; k < l.last; k++ ) {
+                if( std::holds_alternative<load_op>(in[k]) && base.count(std::get<load_op>(in[k]).dst) ) continue;
+                if( auto* c = std::get_if<cast_op>(&in[k]); c && base.count(c->dst) ) continue;
+                reads_of(k, [&](std::string& n) { if( n == name ) read.push_back(k); });
+            }
+            const binary_op* made = st.value.literal ? nullptr : maker(of(st.value.text));
+            const bool sum = made && made->op == "add" && (name_of(made->a) == name || name_of(made->b) == name);
+            if( name == i ) {
+                const Operand& by = made && name_of(made->a) == name ? made->b : made ? made->a : st.value;
+                if(! sum || ! by.literal || by.text != "1" || loop_of(at[0]) ) fail();
+                step_at = at[0];
+                for( std::size_t r : read ) if( r > step_at ) fail();
+                continue;
+            }
+            const Ty& t = a->second;
+            if( is_float(t) || is_ptr(t) || read.size() != 1 || totals.size() == 3 ) fail();
+            if( sum ) { totals.push_back({ name, 0, false, t }); continue; }
+
+            // if v > x { x = v; }
+            const auto* test = std::get_if<binary_op>(&in[read[0]]);
+            if(! test || test->op.size() != 3 || size_of(test->operand) != 8 || is_float(test->operand) ) fail();
+            const bool first = name_of(test->a) == name;
+            const Operand& other = first ? test->b : test->a;
+            if( st.value.literal || other.literal || of(st.value.text) != of(other.text) || (test->op[1] != 'g' && test->op[1] != 'l') ) fail();
+            std::size_t k = read[0] + 1;
+            const auto* go = std::get_if<branch_op>(&in[k]);
+            if(! go || go->nonzero || go->cond != test->dst || label(go->target) <= at[0] ) fail();
+            for( k++; k < at[0]; k++ ) if(! std::holds_alternative<load_op>(in[k]) ) fail();
+            totals.push_back({ name, (test->op[1] == 'g') != first ? 1 : -1, test->op[0] == 's', t });
+        }
+        if( step_at == 0 ) fail();
+    }
+
+    // ───────────── the body ─────────────
+
+    int fresh() { return regs++; }
+    int add_step(const std::string& op, int dst, int a = 0, int b = 0, int c = 0, long long number = 0) {
+        out.steps.push_back({ op, dst, a, b, c, number });
+        if( out.steps.size() > 400 ) fail();
+        return dst;
+    }
+    int constant(std::uint64_t v) {
+        for( std::size_t k = 0; k < out.pool.size(); k++ ) if(! out.pool[k].fixed && out.pool[k].number == v ) return -static_cast<int>(k) - 1;
+        out.pool.push_back({ false, v, {} });
+        return -static_cast<int>(out.pool.size());
+    }
+    int outsider(const Operand& o) {
+        for( std::size_t k = 0; k < out.pool.size(); k++ ) if( out.pool[k].fixed && out.pool[k].value.text == o.text ) return -static_cast<int>(k) - 1;
+        std::size_t many = 0;
+        for( const auto& p : out.pool ) many += p.fixed;
+        if( many == 8 ) fail();
+        out.pool.push_back({ true, 0, o });
+        return -static_cast<int>(out.pool.size());
+    }
+    int in_register(int r) { return r >= 0 ? r : add_step("vmovdqu", fresh(), r); }
+
+    static std::uint64_t bits(const Operand& o) {
+        char* end = nullptr;
+        errno = 0;
+        const std::uint64_t v = o.text[0] == '-' ? static_cast<std::uint64_t>(std::strtoll(o.text.c_str(), &end, 10)) : std::strtoull(o.text.c_str(), &end, 10);
+        if( errno || end == o.text.c_str() || *end ) fail();
+        return v;
+    }
+
+    Val value(const Operand& o) {
+        if( o.literal ) return { constant(bits(o)), false, false, 0, nullptr };
+        const std::string& n = of(o.text);
+        if( auto v = vals.find(n); v != vals.end() ) return v->second;
+        if( stores.count(n) || ! s.fixed_in(Operand{ n, false }, l) ) fail();       // it isn't written yet
+        if( auto t = s.types.find(s.root(n)); t == s.types.end() || ! number(t->second) ) fail();
+        return { outsider(Operand{ n, false }), false, false, 0, nullptr };
+    }
+
+    void define(const std::string& name, const Val& v) { vals[name] = v; }
+
+    bool read_at(std::size_t to, const std::string& name) const {
+        if( is_total(name) ) return true;
+        auto at = live.find(to);
+        return at != live.end() && at->second.count(name) > 0;
+    }
+
+    // At the label `to`, `more` arrive where `there` is: what each one has. `other`: the mask of what is there
+    void meet(Values& there, int other, const Values& more, int who, std::size_t to) {
+        int test = who;
+        bool inverted = false;
+        if( auto sp = splits.find({ who, other }); sp != splits.end() ) { test = sp->second.test; inverted = sp->second.inverted; }
+        else if( who < 0 ) { test = other; inverted = true; }
+        std::vector<std::string> names;
+        for( const auto& [name, v] : more ) names.push_back(name);
+        std::sort(names.begin(), names.end());
+        for( const auto& name : names ) {
+            if(! read_at(to, name) ) continue;
+            const Val& v = more.at(name);
+            auto mine = there.find(name);
+            if( mine == there.end() ) { there[name] = v; continue; }
+            Val& w = mine->second;
+            if( w.reg == v.reg ) continue;
+            if( w.mask || v.mask || test < 0 ) fail();
+            const int yes = inverted ? w.reg : v.reg, no = inverted ? v.reg : w.reg;
+            w = { add_step("blend", fresh(), yes, test, in_register(no)), false, false, std::nullopt, nullptr };
+        }
+    }
+
+    int both(const Val& test, bool holds) {                         // the lanes that are here, where the test is `holds`
+        if( test.inverted == holds ) return add_step("vpandn", fresh(), test.reg, mask == full ? constant(~0ULL) : mask);
+        if( mask == full ) return test.reg;
+        return add_step("vpand", fresh(), test.reg, mask);
+    }
+
+    int together(int a, int b) {                                    // two masks, of different lanes
+        if( auto sp = splits.find({ a, b }); sp != splits.end() ) return sp->second.whole;
+        return add_step("vpor", fresh(), in_register(a), b);
+    }
+
+    void leave_for(std::size_t to, std::size_t k, int who) {        // `who` jump
+        jumps.push_back({ k, to });
+        const Loop* here = loop_of(k);
+        auto w = waiting.find(to);
+        if( here && to > here->last ) {                             // out of the loop: the homes keep what they had
+            next_uneven.insert(here->first);
+            if( loop_mask == full ) return;                         // the next reading knows it
+            if( w == waiting.end() ) fail();
+            Values left = vals;
+            std::vector<std::string> names;
+            for( const auto& [name, home] : homes ) names.push_back(name);
+            std::sort(names.begin(), names.end());
+            for( const auto& name : names ) {
+                if(! read_at(to, name) ) continue;
+                auto v = vals.find(name);
+                if( v == vals.end() ) continue;
+                if( v->second.reg != homes[name] ) add_step("blend", homes[name], v->second.reg, who, homes[name]);
+                left[name] = { homes[name], false, false, std::nullopt, nullptr };
+            }
+            for( const auto& [name, v] : left ) if( read_at(to, name) ) w->second.vals[name] = v;
+            if(! whole.count(to) ) add_step("vpor", w->second.mask, w->second.mask, who);
+            return;
+        }
+        if( w == waiting.end() ) { waiting[to] = { who, vals }; return; }
+        if( here && w->second.mask == full ) fail();
+        meet(w->second.vals, w->second.mask, vals, who, to);
+        if( w->second.mask != full ) w->second.mask = together(w->second.mask, who);       // it also says whose values are whose
+    }
+
+    static bool same_for_all(const Val& v) { return v.stride && *v.stride == 0; }
+
+    void binary(const binary_op& o, std::size_t k) {
+        if(! number(o.operand) ) fail();
+        const bool f = is_float(o.operand);
+        Val a = value(o.a), b = value(o.b);
+        if( a.mask || b.mask ) fail();
+        const std::string& op = o.op;
+        const bool same = same_for_all(a) && same_for_all(b);
+        Val r;
+        if( is_comparison_op(op) ) {
+            r.mask = true;
+            if( same ) { r.stride = 0; r.test = &o; r.x = a.reg; r.y = b.reg; }
+            if( f ) {
+                static const std::unordered_map<std::string, int> how = { { "feq", 0 }, { "fne", 4 }, { "flt", 17 }, { "fle", 18 }, { "fgt", 30 }, { "fge", 29 } };
+                r.test = nullptr; r.stride = std::nullopt;
+                r.reg = add_step("vcmppd", fresh(), in_register(a.reg), b.reg, 0, how.at(op));
+                define(o.dst, r);
+                return;
+            }
+            if( op == "eq" || op == "ne" ) {
+                if( a.reg < 0 ) std::swap(a, b);
+                r.reg = add_step("vpcmpeqq", fresh(), in_register(a.reg), b.reg);
+                r.inverted = op == "ne";
+            }
+            else {
+                const bool sign = op[0] == 's', greater = op[1] == 'g', equal = op[2] == 'e';
+                if( greater == equal ) std::swap(a, b);             // a > b, or not a > b
+                auto flip = [&](const Val& v) {
+                    if( sign ) return v.reg;
+                    if( v.reg < 0 && ! out.pool[static_cast<std::size_t>(-v.reg - 1)].fixed ) return constant(out.pool[static_cast<std::size_t>(-v.reg - 1)].number ^ (1ULL << 63));
+                    return add_step("vpxor", fresh(), in_register(v.reg), constant(1ULL << 63));
+                };
+                const int x = flip(a), y = flip(b);
+                r.reg = add_step("vpcmpgtq", fresh(), in_register(x), y);
+                r.inverted = equal;
+            }
+            define(o.dst, r);
+            return;
+        }
+        if( same ) r.stride = 0;
+        long long c = 0;
+        const bool by_number = o.b.literal && decimal(o.b, c), two = by_number && c > 0 && (c & (c - 1)) == 0;
+        const int log = two ? __builtin_ctzll(static_cast<unsigned long long>(c)) : 0;
+        auto shifted = [&](const char* what, long long by) { return by ? add_step(what, fresh(), in_register(a.reg), 0, 0, by) : a.reg; };
+        auto scaled = [&](long long by) { if( a.stride ) r.stride = static_cast<long long>(static_cast<unsigned long long>(*a.stride) * static_cast<unsigned long long>(by)); };
+
+        if( f ) {
+            static const std::unordered_map<std::string, const char*> how = { { "fadd", "vaddpd" }, { "fsub", "vsubpd" }, { "fmul", "vmulpd" }, { "fdiv", "vdivpd" } };
+            auto h = how.find(op);
+            if( h == how.end() ) fail();
+            if( a.reg < 0 && b.reg >= 0 && (op == "fadd" || op == "fmul") ) std::swap(a, b);
+            r.reg = add_step(h->second, fresh(), in_register(a.reg), b.reg);
+        }
+        else if( op == "add" || op == "sub" ) {
+            if( a.stride && b.stride ) r.stride = op == "add" ? *a.stride + *b.stride : *a.stride - *b.stride;
+            if( op == "add" && a.reg < 0 ) std::swap(a, b);
+            r.reg = add_step(op == "add" ? "vpaddq" : "vpsubq", fresh(), in_register(a.reg), b.reg);
+        }
+        else if( op == "and" || op == "or" || op == "xor" ) {
+            if( a.reg < 0 ) std::swap(a, b);
+            r.reg = add_step(op == "and" ? "vpand" : op == "or" ? "vpor" : "vpxor", fresh(), in_register(a.reg), b.reg);
+        }
+        else if( op == "mul" && by_number && c > 0 && (two || ((c - 1) & (c - 2)) == 0) ) {
+            scaled(c);
+            if( two ) r.reg = shifted("vpsllq", log);
+            else { const int x = in_register(a.reg); r.reg = add_step("vpaddq", fresh(), add_step("vpsllq", fresh(), x, 0, 0, __builtin_ctzll(static_cast<unsigned long long>(c - 1))), x); }
+        }
+        else if( op == "mul" ) {
+            if( by_number ) scaled(c);
+            if( a.reg < 0 ) std::swap(a, b);
+            r.reg = add_step("mul", fresh(), in_register(a.reg), b.reg);
+        }
+        else if( op == "shl" && by_number && c >= 0 && c < 63 ) { scaled(1LL << c); r.reg = shifted("vpsllq", c); }
+        else if( op == "shr" && by_number && c >= 0 && c < 64 && ! is_signed(o.operand) ) r.reg = shifted("vpsrlq", c);
+        else if( op == "udiv" && two )  r.reg = shifted("vpsrlq", log);
+        else if( op == "urem" && two )  r.reg = add_step("vpand", fresh(), in_register(a.reg), constant(static_cast<std::uint64_t>(c) - 1));
+        else fail();
+        define(o.dst, r);
+    }
+
+    void instruction(std::size_t k) {
+        Instruction& it = in[k];
+        if( auto* lb = std::get_if<label_op>(&it) ) { arrive(k, lb->name); return; }
+        if( mask == nobody ) return;                                // no lane gets here
+        if( std::holds_alternative<alloc_op>(it) || k == step_at ) return;
+        if( auto* o = std::get_if<load_op>(&it) ) {
+            if( base.count(o->dst) ) return;
+            const Val v = value(Operand{ o->src, false });
+            if( v.mask ) fail();
+            define(o->dst, { add_step("vmovdqu", fresh(), v.reg), false, false, v.stride, nullptr });
+        }
+        else if( auto* c = std::get_if<cast_op>(&it) ) {
+            if( base.count(c->dst) ) return;
+            if(! number(c->from) || ! number(c->to) ) fail();
+            const Val v = value(Operand{ c->src, false });
+            if( v.mask || is_float(c->from) ) fail();
+            if( is_float(c->to) ) define(c->dst, { add_step(is_signed(c->from) ? "signed" : "unsigned", fresh(), in_register(v.reg)), false, false, same_for_all(v) ? v.stride : std::nullopt, nullptr });
+            else define(c->dst, { add_step("vmovdqu", fresh(), v.reg), false, false, v.stride, nullptr });
+        }
+        else if( auto* o = std::get_if<binary_op>(&it) ) {
+            if( auto u = s.uses.find(o->dst); k < step_at && u != s.uses.end() && u->second.size() == 1 && u->second[0] == step_at ) return;     // i + 1
+            binary(*o, k);
+        }
+        else if( auto* st = std::get_if<store_op>(&it) ) { const Val v = value(st->value); if( v.mask ) fail(); vals[st->target] = v; }
+        else if( auto* d = std::get_if<deref_op>(&it) ) {
+            if( mask != full || d->forced || d->via_lea || ! number(d->type) ) fail();
+            const Val p = value(Operand{ d->src, false });
+            if( p.mask ) fail();
+            const char* how = ! p.stride ? "gather" : *p.stride == 0 ? "load" : *p.stride == 8 ? "row" : "gather";
+            if( how[0] == 'g' && loop_of(k) ) fail();                // four reads and putting them together take longer than the sum
+            define(d->dst, { add_step(how, fresh(), in_register(p.reg)), false, false, same_for_all(p) ? p.stride : std::nullopt, nullptr });
+        }
+        else if( auto* w = std::get_if<storep_op>(&it) ) {
+            if( mask != full ) fail();
+            const Val v = value(w->value);
+            if( v.mask ) fail();
+            add_step("store", 0, in_register(v.reg));
+        }
+        else if( auto* b = std::get_if<br_op>(&it) ) {
+            const std::size_t to = label(b->target);
+            if( to < k ) { go_back(k, to); return; }
+            leave_for(to, k, mask);
+            mask = nobody;
+        }
+        else if( auto* b = std::get_if<branch_op>(&it) ) {
+            const std::size_t to = label(b->target);
+            if( to < k ) fail();
+            const Val c = value(Operand{ b->cond, false });
+            if(! c.mask ) fail();
+            const Loop* here = loop_of(k);
+            if( mask == full && c.test && here && to > here->last ) {       // all of them leave the loop, or none
+                if( even_exit ) fail();
+                even_exit = to;
+                for( const auto& [name, v] : vals ) if( read_at(to, name) ) {
+                    if( auto h = homes.find(name); h != homes.end() && h->second != v.reg ) fail();
+                    even_vals[name] = v;
+                }
+                add_step((b->nonzero ? "if " : "unless ") + c.test->op, 0, c.x, c.y, 0, static_cast<long long>(to));
+                return;
+            }
+            if( mask == nobody ) return;
+            const int before = mask, go = both(c, b->nonzero), stay = both(c, ! b->nonzero);
+            // c.reg is true where: the lanes that go, if `nonzero`
+            splits[{ go, stay }] = { before, c.reg, b->nonzero == c.inverted };
+            splits[{ stay, go }] = { before, c.reg, b->nonzero != c.inverted };
+            leave_for(to, k, go);
+            mask = stay;
+        }
+        else fail();
+    }
+
+    std::size_t even_exit = 0;
+    Values even_vals;
+
+    void enter(const Loop& o) {
+        const std::size_t k = o.first;
+        if( waiting.count(k) || mask == nobody ) fail();
+        const bool alone = mask != full || uneven.count(k);
+        if( alone ) next_uneven.insert(k);
+        homes.clear(); around.clear(); even_vals.clear(); even_exit = 0;
+
+        std::unordered_set<std::size_t> exits;
+        std::unordered_set<std::string> written;
+        for( std::size_t j = o.first + 1; j < o.last; j++ ) {
+            if( auto* t = label_in(in[j]); t && ! std::holds_alternative<label_op>(in[j]) && label(*t) > o.last ) exits.insert(label(*t));
+            if( auto* st = std::get_if<store_op>(&in[j]) ) written.insert(st->target);
+            else each_name(in[j], [&](std::string& n) { written.insert(n); }, [](std::string&) {});
+        }
+        std::vector<std::string> names(written.begin(), written.end());
+        std::sort(names.begin(), names.end());
+        for( const auto& name : names ) {
+            bool after = false;
+            for( std::size_t e : exits ) after |= read_at(e, name);
+            auto v = vals.find(name);
+            if( v != vals.end() && ! read_at(k, name) && ! after ) { vals.erase(v); continue; }
+            if( v == vals.end() && ! after ) continue;
+            if( v != vals.end() && v->second.mask ) fail();
+            if( v == vals.end() && ! alone ) continue;
+            Val home = v == vals.end() ? Val{ constant(0), false, false, std::nullopt, nullptr } : v->second;
+            home.reg = homes[name] = add_step("vmovdqu", fresh(), home.reg);
+            if( alone || mixed.count({ k, name }) ) { home.stride = std::nullopt; next_mixed[{ k, name }] = true; }
+            around[name] = home;
+            if( v != vals.end() ) vals[name] = home;
+        }
+        if( alone ) {
+            std::vector<std::size_t> sorted(exits.begin(), exits.end());
+            std::sort(sorted.begin(), sorted.end());
+            for( std::size_t e : sorted ) {
+                if( waiting.count(e) ) fail();
+                waiting[e] = { whole.count(e) ? full : add_step("vmovdqu", fresh(), constant(0)), {} };
+            }
+            mask = loop_mask = add_step("vmovdqu", fresh(), mask == full ? constant(~0ULL) : mask);
+        }
+        else loop_mask = full;
+        add_step("label", 0, 0, 0, 0, static_cast<long long>(k));
+    }
+
+    void arrive(std::size_t k, const std::string&) {
+        for( const auto& o : inner ) if( o.first == k ) { enter(o); return; }
+        if( even_exit == k ) {
+            if( mask != nobody || waiting.count(k) ) fail();
+            add_step("label", 0, 0, 0, 0, static_cast<long long>(k));
+            vals = even_vals; mask = full; even_exit = 0;
+            return;
+        }
+        // is there a lane that isn't here? Only those that jumped over this place, or still go around
+        bool all = ! loop_of(k) || loop_mask == full;
+        for( const auto& j : jumps ) all &= ! (j.from < k && j.to > k);
+        if( all && ! loop_of(k) ) next_whole.insert(k);
+        auto w = waiting.find(k);
+        if( w != waiting.end() ) {
+            if( mask == nobody ) { mask = w->second.mask; vals = w->second.vals; }
+            else {
+                meet(vals, mask, w->second.vals, w->second.mask, k);
+                if(! all ) mask = together(mask, w->second.mask);
+            }
+            waiting.erase(w);
+        }
+        if( all && mask != nobody ) mask = full;
+    }
+
+    void go_back(std::size_t k, std::size_t to) {
+        const Loop* o = loop_of(k);
+        if(! o || o->first != to || o->last != k ) fail();          // `continue`
+        if( loop_mask == full && mask != full && ! next_uneven.count(to) ) fail();
+        if( loop_mask != full && (mask == nobody || mask == full) ) fail();
+        std::vector<std::string> names;
+        for( const auto& [name, home] : homes ) names.push_back(name);
+        std::sort(names.begin(), names.end());
+        std::vector<std::pair<std::string, int>> news;
+        for( const auto& name : names ) {
+            auto v = vals.find(name);
+            if( v == vals.end() || v->second.reg == homes[name] || ! read_at(to, name) ) continue;
+            if( v->second.mask ) fail();
+            if( v->second.stride != around[name].stride ) next_mixed[{ to, name }] = true;
+            int r = v->second.reg;
+            for( const auto& other : homes ) if( other.second == r ) { r = add_step("vmovdqu", fresh(), r); break; }     // it's written here too
+            news.push_back({ name, r });
+        }
+        for( const auto& [name, r] : news ) {
+            bool after = false;                                     // the lanes that left it still need theirs
+            for( const auto& e : waiting ) after |= e.first > k && read_at(e.first, name);
+            if( loop_mask != full && after ) add_step("blend", homes[name], r, mask, homes[name]);
+            else add_step("vmovdqu", homes[name], r);
+        }
+        if( loop_mask == full ) add_step("jump", 0, 0, 0, 0, static_cast<long long>(to));
+        else {
+            add_step("vmovdqu", loop_mask, mask);
+            add_step("any", 0, loop_mask, 0, 0, static_cast<long long>(to));
+        }
+        mask = nobody;
+        homes.clear();
+    }
+
+    void read_body() {
+        out.steps.clear(); out.pool.clear();
+        vals.clear(); homes.clear(); around.clear(); waiting.clear(); splits.clear();
+        next_mixed.clear(); next_uneven.clear(); next_whole.clear(); jumps.clear();
+        mask = full; regs = 0; loop_mask = full; even_exit = 0;
+        out.totals.clear();
+        for( const auto& t : totals ) {
+            const int home = fresh();
+            vals[t.name] = { home, false, false, std::nullopt, nullptr };
+            out.totals.push_back({ home, t.extreme, t.sign, Operand{ t.name, false } });
+        }
+        vals[i] = { add_step("index", fresh()), false, false, 1, nullptr };
+        for( std::size_t k = leave_at + 1; k < l.last; k++ ) instruction(k);
+        if( uneven != next_uneven ) return;                         // the next reading is another one
+        if( mask != full ) fail();
+        for( std::size_t k = 0; k < totals.size(); k++ ) add_step("vmovdqu", out.totals[k].at, vals.at(totals[k].name).reg);
+    }
+
+    // Registers: two are of the backend
+    void assign() {
+        const int n = static_cast<int>(out.steps.size());
+        struct Life { int first = 1 << 30, last = -1, writes = 0; };
+        std::vector<Life> life(static_cast<std::size_t>(regs));
+        std::vector<std::pair<int, int>> loops;
+        std::unordered_map<long long, int> labels;
+        for( int k = 0; k < n; k++ ) {
+            const auto& st = out.steps[static_cast<std::size_t>(k)];
+            if( st.op == "label" ) labels[st.number] = k;
+            if( (st.op == "jump" || st.op == "any") && labels.count(st.number) ) loops.push_back({ labels[st.number], k });
+        }
+        auto touch = [&](int r, int k) { if( r < 0 ) return; auto& v = life[static_cast<std::size_t>(r)]; v.first = std::min(v.first, k); v.last = std::max(v.last, k); };
+        for( int k = 0; k < n; k++ ) {
+            const auto& st = out.steps[static_cast<std::size_t>(k)];
+            if( st.writes() ) { touch(st.dst, k); life[static_cast<std::size_t>(st.dst)].writes++; }
+            if( st.one() ) touch(st.a, k);
+            if( st.two() ) touch(st.b, k);
+            if( st.three() ) touch(st.c, k);
+        }
+        for( const auto& t : out.totals ) life[static_cast<std::size_t>(t.at)] = { -1, n, 2 };
+        for( auto& v : life ) for( auto [a, b] : loops )            // it's read again in the next turn
+            if( v.first <= b && v.last >= a && (v.first < a || v.writes > 1) ) { v.first = std::min(v.first, a); v.last = std::max(v.last, b); }
+
+        std::vector<int> order, home(static_cast<std::size_t>(regs), -1), until(16, -2);
+        for( int r = 0; r < regs; r++ ) if( life[static_cast<std::size_t>(r)].last >= 0 ) order.push_back(r);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return std::pair{ life[static_cast<std::size_t>(a)].first, a } < std::pair{ life[static_cast<std::size_t>(b)].first, b }; });
+        for( int r : order ) {
+            const auto& v = life[static_cast<std::size_t>(r)];
+            for( int x = 2; x < 16 && home[static_cast<std::size_t>(r)] < 0; x++ )
+                if( until[static_cast<std::size_t>(x)] <= v.first && ! (v.writes > 1 && until[static_cast<std::size_t>(x)] == v.first) ) { home[static_cast<std::size_t>(r)] = x; until[static_cast<std::size_t>(x)] = v.last; }
+            if( home[static_cast<std::size_t>(r)] < 0 ) fail();
+        }
+        auto put = [&](int& r) { if( r >= 0 ) r = home[static_cast<std::size_t>(r)]; };
+        for( auto& st : out.steps ) {
+            if( st.writes() ) put(st.dst);
+            if( st.one() ) put(st.a);
+            if( st.two() ) put(st.b);
+            if( st.three() ) put(st.c);
+        }
+        for( auto& t : out.totals ) put(t.at);
+    }
+
+    void remove_unused() {
+        for( bool changed = true; changed; ) {
+            changed = false;
+            std::unordered_set<int> read;
+            for( const auto& t : out.totals ) read.insert(t.at);
+            for( const auto& st : out.steps ) { if( st.one() ) read.insert(st.a); if( st.two() ) read.insert(st.b); if( st.three() ) read.insert(st.c); }
+            std::vector<lane_step> kept;
+            for( auto& st : out.steps ) {
+                if( st.writes() && ! read.count(st.dst) ) { changed = true; continue; }
+                kept.push_back(std::move(st));
+            }
+            out.steps = std::move(kept);
+        }
+    }
+
+    bool run() {
+        const std::string top = std::get<label_op>(in[l.first]).name;
+        if( s.jumps.at(top).size() != 1 || ! std::holds_alternative<br_op>(in[l.last]) || l.last - l.first > 250 ) return false;
+        for( const Loop& o : s.loops ) if( o.first > l.first && o.last < l.last ) inner.push_back(o);
+        if( inner.empty() ) return false;
+        for( const auto& a : inner ) for( const auto& b : inner ) if( a.first < b.first && b.first < a.last ) return false;
+
+        for( leave_at = l.first + 1; leave_at < l.last && ! std::holds_alternative<branch_op>(in[leave_at]); leave_at++ )
+            if( ! std::holds_alternative<load_op>(in[leave_at]) && ! std::holds_alternative<binary_op>(in[leave_at]) ) return false;
+        if( leave_at == l.last || leave_at - l.first > 4 ) return false;
+        const auto& leave = std::get<branch_op>(in[leave_at]);
+        const auto* test = std::get_if<binary_op>(&in[leave_at - 1]);
+        if(! test || test->dst != leave.cond || leave.nonzero || test->a.literal || size_of(test->operand) != 8 ) return false;
+        if( test->op != "ult" && test->op != "ule" && test->op != "slt" && test->op != "sle" ) return false;
+        for( std::size_t k = l.first + 1; k < leave_at; k++ ) if( auto* b = std::get_if<binary_op>(&in[k]); b && b != test ) return false;
+        i = s.root(test->a.text);
+        if(! s.plain(i) || ! s.allocs.count(i) || ! s.fixed_in(test->b, l) ) return false;
+        out.is_signed = test->op[0] == 's';
+        out.equal     = test->op[2] == 'e';
+
+        bool worth = false;
+        for( std::size_t k = leave_at + 1; k < l.last; k++ ) {
+            if( auto* t = label_in(in[k]) ) { auto a = s.labels.find(*t); if( a == s.labels.end() || a->second <= l.first || a->second > l.last ) return false; }
+            else if( auto* w = std::get_if<storep_op>(&in[k]) ) {
+                if( write || w->forced || w->via_lea || size_of(w->type) != 8 || is_tuple(w->type) || loop_of(k) ) return false;
+                write = w;
+            }
+            else if( std::holds_alternative<deref_op>(in[k]) ) { if( write ) return false; }
+            else if( ! std::holds_alternative<binary_op>(in[k]) && ! std::holds_alternative<cast_op>(in[k]) && ! std::holds_alternative<load_op>(in[k])
+                  && ! std::holds_alternative<store_op>(in[k]) && ! std::holds_alternative<alloc_op>(in[k]) && ! std::holds_alternative<label_op>(in[k]) ) return false;
+        }
+        try {
+            copies();
+            liveness();
+            shared();
+            if( write ) {                                           // base + i * 8 + a constant
+                Line at = line(Operand{ of(write->ptr), false }, 0);
+                if( at.times != 8 || at.base.empty() || at.constant != static_cast<int>(at.constant) ) fail();
+                out.writes = true;
+                out.base   = Operand{ at.base, false };
+                out.offset = at.constant;
+                for( std::size_t k = leave_at + 1; k < l.last; k++ )            // it would be given up all the time
+                    if( auto* d = std::get_if<deref_op>(&in[k]) ) if( from(Operand{ d->src, false }, at.base, 0) ) fail();
+            }
+            bool same = false;
+            for( int round = 0; round < 10 && ! same; round++ ) {
+                read_body();
+                same = round > 0 && mixed == next_mixed && uneven == next_uneven && whole == next_whole;
+                mixed = next_mixed; uneven = next_uneven; whole = next_whole;
+            }
+            if(! same ) fail();
+
+            // Is there something that a loop inside can't do by itself? Turns of their own, an `if`, or a sum of floats
+            for( const auto& o : inner ) {
+                worth |= uneven.count(o.first) > 0;
+                for( const auto& j : jumps ) worth |= j.from > o.first && j.from < o.last && j.to < o.last && j.to != o.first;      // an `if`
+                for( const auto& [name, at] : stores ) if( is_float(s.allocs.at(name)) ) for( std::size_t k : at ) worth |= k > o.first && k < o.last;
+            }
+            if(! worth ) fail();
+            remove_unused();
+            assign();
+        } catch( const Fail& ) { return false; }
+
+        out.dst   = "lane" + tag;
+        out.type  = s.allocs.at(i);
+        out.index = Operand{ i, false };
+        out.limit = test->b;
+        if(! out.limit.literal ) out.limit.text = s.root(out.limit.text);
+        before.push_back(out);
+        for( std::size_t k = 0; k < totals.size(); k++ ) {
+            const auto& t = totals[k];
+            const std::string made = "lanes" + std::to_string(k) + tag, sum = "lanesum" + std::to_string(k) + tag;
+            before.push_back(vtotal_op{ made, t.type, out.totals[k].at, false });
+            if( t.extreme ) { before.push_back(store_op{ t.name, Operand{ made, false } }); continue; }
+            before.push_back(binary_op{ sum, "add", t.type, t.type, Operand{ t.name, false }, Operand{ made, false } });
+            before.push_back(store_op{ t.name, Operand{ sum, false } });
+        }
+        before.push_back(store_op{ i, Operand{ out.dst, false } });
+        return true;
+    }
+};
+
+template<class Size>
+Code turn_lanes(Code in, Size size_of) {
+    Shape s(in);
+    std::unordered_map<std::size_t, Code> before;
+    int n = 0;
+    for( const Loop& l : s.loops ) {
+        LaneMap<Size> m{ in, s, l, size_of, "_l" + std::to_string(n) };
+        if( m.run() ) { before[l.first] = std::move(m.before); n++; }
+    }
+    return n ? rebuild(in, before, {}) : in;
+}
+
+// ─────────────────────────────────────────────────────────────
 //     while x != 0 { x = x & (x - 1); n++; }   ->   n = n + how many bits x has; x = 0
 //
 // With sums inside the number, two bits, four and eight at a time: the same work for any number, and no jumps.
@@ -4253,6 +5005,7 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
         for( int k = 0; k < 8 && hoist_reads(code, size_of); k++ );
         if( opt.pairs ) { code = count_bits(std::move(code), size_of); simplify(); }
     }
+    if( opt.lanes ) code = turn_lanes(std::move(code), size_of);
     if( opt.vector_sums ) code = sum_vectors(std::move(code), size_of);
     if( opt.vector_maps ) code = map_vectors(std::move(code), size_of, opt.vector_maps);
     if( opt.vector_scans ) code = scan_vectors(std::move(code), size_of);
@@ -4306,7 +5059,7 @@ void each_function(Ins& ins, F change) {
 // `size_of` is a pointer, not a type for each backend: this way the passes above are compiled only once.
 inline void optimize_program(Ins& ins, const std::string& entrypoint, std::size_t (*size_of)(const Ty&), const Options& opt) {
     each_function(ins, [](Code c) { unique_names(c); return c; });
-    ins.set = inline_calls(std::move(ins.set), entrypoint);
+    ins.set = inline_calls(std::move(ins.set), entrypoint, opt.lanes);
     each_function(ins, [&](Code c) { return optimize_function(std::move(c), entrypoint, size_of, opt); });
 }
 

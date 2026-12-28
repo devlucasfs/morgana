@@ -256,6 +256,34 @@ struct vmap_op          {
     Operand start;
     bool twice = false;                     // two turns can be done at the same time, if `overlaps` allow it
 };
+// same: four turns of a loop at the same time, one in each lane of 32 bytes, with the loops that are inside (turn_lanes).
+// Gives the new index: less than four turns, or all of them without AVX2, are for the loop below.
+struct lane_step        {
+    std::string op;                         // of AVX2, or: index, blend, mul, signed, unsigned, load, row, gather, store,
+                                            // label, jump, any, if and unless (followed by a comparison)
+    int dst = 0, a = 0, b = 0, c = 0;       // registers, or -1 - k: pool[k]
+    long long number = 0;                   // of a shift, or the label
+
+    bool jumps() const { return op == "label" || op == "jump"; }
+    bool tests() const { return op.rfind("if ", 0) == 0 || op.rfind("unless ", 0) == 0; }
+    bool writes() const { return ! jumps() && ! tests() && op != "any" && op != "store"; }
+    bool one() const { return ! jumps() && op != "index"; }
+    bool two() const {
+        return one() && op != "vmovdqu" && op != "vpsllq" && op != "vpsrlq" && op != "signed" && op != "unsigned" && op != "load"
+            && op != "row" && op != "gather" && op != "store" && op != "any";
+    }
+    bool three() const { return op == "blend"; }                // dst = b ? a : c
+};
+struct vlanes_op        {
+    std::string dst; Ty type; Operand index, limit; bool is_signed = false, equal = false;     // while index < limit, or <=
+    struct Same { bool fixed; std::uint64_t number; Operand value; };       // what every lane has: a number, or a value
+    std::vector<Same> pool;
+    struct Total { int at; int extreme; bool sign; Operand start; };        // a sum, or the biggest (1) or the smallest (-1)
+    std::vector<Total> totals;              // read by the vtotal_op's right after it
+    std::vector<lane_step> steps;
+    bool writes = false; Operand base;      // the steps can store base[index]
+    long long offset = 0;                   // in bytes, of base
+};
 // same: `while i < n && a[i] == b[i] && a[i] != 0 { i++; }`, 16 bytes at a time (scan_vectors). Gives how many
 // turns are sure to happen; the loop below does what is left. `pointers` are the addresses of the first ones.
 struct vscan_op         {
@@ -304,7 +332,7 @@ E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
 E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(str_op) \
-E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
+E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op) E(vlanes_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
 
 #define X(id) , id
 using Instruction = std::variant<std::monostate INSTRUCTION_SET(X)>;

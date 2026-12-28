@@ -125,6 +125,7 @@ void codegen(std::string target, FILE *output, Ins ins) {
         inline_it(cast_op);
         inline_it(select_op);
         inline_it(vsum_op);
+        inline_it(vlanes_op);
         inline_it(vmap_op);
         inline_it(vscan_op);
         inline_it(vdiv_op);
