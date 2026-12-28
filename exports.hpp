@@ -11,6 +11,8 @@ E("aarch64-darwin", aarch64_darwin, aarch64_darwin_behaviour, "_start") \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
 E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
 E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start") 
+#include <cmath>
+#include <cstring>
 // exports.hpp has a pasted copy of this file: `pragma once` alone can't see that it's the same one
 #ifndef MORGANA_X86_64_LINUX_ASMGEN
 #define MORGANA_X86_64_LINUX_ASMGEN
@@ -2774,19 +2776,30 @@ public:
         }
         I("movq", mem(index), "%rcx");
         I("movq", mem(limit), "%rdx");
+        if(! op.search ) {
         I("cmpq", "%rdx", "%rcx");                              // are there four turns?
         I(op.equal ? (op.is_signed ? "jg" : "ja") : (op.is_signed ? "jge" : "jae"), done);
         I("movq", "%rdx", "%rax");
         I("subq", "%rcx", "%rax");
-        I("cmpq", op.equal ? "$3" : "$4", "%rax");
+        const std::string needs = imm(3 * op.by + (op.equal ? 0 : 1));
+        I("cmpq", needs, "%rax");
         I("jb", done);
-        I("subq", op.equal ? "$3" : "$4", "%rdx");              // the last index that has them
+        I("subq", needs, "%rdx");                               // the last index that has them
+        }
         with_avx2(done);
+        for( const auto& t : op.totals ) if( t.extreme ) I("vpbroadcastq", xn(t.at), yn(t.at));
         for( std::size_t k = 0; k < op.pool.size(); k++ ) if( op.pool[k].fixed ) {
+            if( op.pool[k].small ) {
+                I("movq", mem(slots[k]), "%rax");
+                I("movq", "%rax", "%r10");
+                I("shrq", "$52", "%r10");
+                I("jnz", out);
+                I("vcvtsi2sdq", "%rax, %xmm0", "%xmm0");
+                I("vmovsd", "%xmm0", mem(slots[k]));
+            }
             I("vbroadcastsd", mem(slots[k]), "%ymm0");
             I("vmovdqu", "%ymm0", mem(slots[k]));
         }
-        for( const auto& t : op.totals ) if( t.extreme ) I("vpbroadcastq", xn(t.at), yn(t.at));
         if( op.writes ) I("movq", mem(base), "%rsi");
         const long window = op.writes ? alloca_bytes(32, 8) : 0;
 
@@ -2815,7 +2828,18 @@ public:
         bool counts = false;
         for( const auto& st : op.steps ) counts |= st.op == "any";
         if( counts ) { I("movl", "$64", "%edi"); I("movl", "$256", "%r9d"); }
+        if( op.small_at >= 0 ) {
+            std::string bytes;
+            for( long long k = 0; k < 4; k++ ) { const double d = static_cast<double>(k * op.by); bytes.append(reinterpret_cast<const char*>(&d), 8); }
+            I("vcvtsi2sdq", "%rcx, %xmm0", "%xmm0");
+            I("vbroadcastsd", "%xmm0", "%ymm0");
+            I("vaddpd", data_label(bytes) + "(%rip), %ymm0", yn(op.small_at));
+        }
         align(l);
+        if( op.small_at >= 0 ) {                                // 26 bits: its square is exact too
+            I("cmpq", imm((1LL << 26) - 3 * op.by), "%rcx");
+            I("jae", out);
+        }
         if( op.writes ) {
             I("leaq", std::to_string(op.offset) + "(%rsi,%rcx,8)", "%r8");
             bool gathers = false;
@@ -2851,7 +2875,7 @@ public:
             }
             else if( o == "index" ) {
                 std::string bytes;
-                for( int k = 0; k < 4; k++ ) { bytes.push_back(static_cast<char>(k)); bytes.append(7, '\0'); }
+                for( long long k = 0; k < 4; k++ ) for( int b = 0; b < 8; b++ ) bytes.push_back(static_cast<char>((k * op.by) >> (8 * b)));
                 I("vmovq", "%rcx", "%xmm0");
                 I("vpbroadcastq", "%xmm0", "%ymm0");
                 I("vpaddq", data_label(bytes) + "(%rip), %ymm0", yn(st.dst));
@@ -2904,21 +2928,64 @@ public:
                 I("vinsertf128", "$1, %xmm1, %ymm0", yn(st.dst));
             }
             else if( o == "store" ) I("vmovdqu", yn(st.a), "(%r8)");
+            else if( o == "leave" ) { I("vptest", yn(st.a), yn(st.a)); I("jnz", out); }
+            else if( o == "smallindex" ) {}                     // it's `small_at`
+            else if( o == "small" ) {
+                I("vpsrlq", "$52, " + yn(st.a), "%ymm0");
+                I("vptest", src(st.c), "%ymm0");
+                I("jnz", out);
+                I("vpor", all(0x4330000000000000ULL) + ", " + yn(st.a), "%ymm0");      // 2^52 + a
+                I("vsubpd", all(0x4330000000000000ULL) + ", %ymm0", yn(st.dst));
+            }
+            else if( o == "whole" ) {
+                I("vaddpd", all(0x4330000000000000ULL) + ", " + yn(st.a), "%ymm0");
+                I("vpxor", all(0x4330000000000000ULL) + ", %ymm0", yn(st.dst));
+            }
+            else if( o == "nonzero" ) {                         // the loop below does what the program says
+                I("vpcmpeqq", all(0) + ", " + yn(st.a), "%ymm0");
+                I("vptest", src(st.c), "%ymm0");
+                I("jnz", out);
+            }
+            else if( o == "rem" || o == "quot" ) {
+                I("vdivpd", src(st.b) + ", " + yn(st.a), "%ymm1");
+                I("vroundpd", "$3, %ymm1", o == "quot" ? yn(st.dst) : "%ymm1");
+                if( o == "rem" ) { I("vmulpd", src(st.b) + ", %ymm1", "%ymm1"); I("vsubpd", "%ymm1, " + yn(st.a), yn(st.dst)); }
+            }
+            else if( o == "near" ) {                            // with an inverse a bit smaller: the quotient is right, or one less
+                const double m = static_cast<double>(st.number), inverse = std::nextafter(std::nextafter(1.0 / m, 0.0), 0.0);
+                std::uint64_t mb = 0, ib = 0;
+                std::memcpy(&mb, &m, 8); std::memcpy(&ib, &inverse, 8);
+                I("vmulpd", all(ib) + ", " + yn(st.a), "%ymm1");
+                I("vroundpd", "$3, %ymm1", "%ymm1");
+                I("vmulpd", all(mb) + ", %ymm1", "%ymm1");
+                I("vsubpd", "%ymm1, " + yn(st.a), "%ymm0");
+                I("vsubpd", all(mb) + ", %ymm0", "%ymm1");
+                I("vblendvpd", "%ymm1, %ymm0, %ymm1", yn(st.dst));                      // less than 0: the one before
+            }
             else I(o, src(st.b) + ", " + yn(st.a), yn(st.dst));
 
             if( st.writes() )                                   // there are two kinds of blend, and the wrong one takes longer
                 of_floats[static_cast<std::size_t>(st.dst)] = o.size() == 6 && o.substr(4) == "pd" ? true
-                    : o == "signed" || o == "unsigned" || ((o == "blend" || o == "vmovdqu") && st.a >= 0 && of_floats[static_cast<std::size_t>(st.a)]);
+                    : o == "signed" || o == "unsigned" || o == "small" || o == "smallindex" || o == "rem" || o == "quot" || o == "near" || ((o == "blend" || o == "vmovdqu") && st.a >= 0 && of_floats[static_cast<std::size_t>(st.a)]);
         }
-        I("addq", "$4", "%rcx");
+        I("addq", imm(4 * op.by), "%rcx");
+        if( op.small_at >= 0 ) {
+            const double d = static_cast<double>(4 * op.by);
+            std::uint64_t as = 0;
+            std::memcpy(&as, &d, 8);
+            I("vaddpd", all(as) + ", " + yn(op.small_at), yn(op.small_at));
+        }
         if( counts ) {                                          // rdi: turns of the loops inside, r9: lanes that were in them
             I("leaq", "(%rdi,%rdi,2)", "%rax");                 // when it's less than one and a half, one by one is faster
             I("leaq", "(%r9,%r9)", "%r10");
             I("cmpq", "%rax", "%r10");
             I("jb", out);
         }
+        if( op.search ) I("jmp", l);
+        else {
         I("cmpq", "%rdx", "%rcx");
         I(op.is_signed ? "jle" : "jbe", l);
+        }
 
         put_label(out);
         for( const auto& t : op.totals ) {                      // the lanes together, in the lowest

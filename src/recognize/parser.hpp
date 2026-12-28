@@ -263,29 +263,35 @@ struct vmap_op          {
 // Gives the new index: less than four turns, or all of them without AVX2, are for the loop below.
 struct lane_step        {
     std::string op;                         // of AVX2, or: index, blend, mul, signed, unsigned, load, row, gather, store,
-                                            // label, jump, any, if and unless (followed by a comparison)
+                                            // label, jump, any, if and unless (followed by a comparison), leave (the group isn't done if a
+                                            // lane is in a), and with integers in a f64: small (makes it), whole (back),
+                                            // smallindex, rem, quot, near (rem by `number`), nonzero. c: the lanes that need it
     int dst = 0, a = 0, b = 0, c = 0;       // registers, or -1 - k: pool[k]
     long long number = 0;                   // of a shift, or the label
 
     bool jumps() const { return op == "label" || op == "jump"; }
     bool tests() const { return op.rfind("if ", 0) == 0 || op.rfind("unless ", 0) == 0; }
-    bool writes() const { return ! jumps() && ! tests() && op != "any" && op != "store"; }
-    bool one() const { return ! jumps() && op != "index"; }
+    bool writes() const { return ! jumps() && ! tests() && op != "any" && op != "store" && op != "leave" && op != "nonzero"; }
+    bool one() const { return ! jumps() && op != "index" && op != "smallindex"; }
     bool two() const {
         return one() && op != "vmovdqu" && op != "vpsllq" && op != "vpsrlq" && op != "signed" && op != "unsigned" && op != "load"
-            && op != "row" && op != "gather" && op != "store" && op != "any";
+            && op != "row" && op != "gather" && op != "store" && op != "any" && op != "leave"
+            && op != "small" && op != "whole" && op != "near" && op != "nonzero";
     }
-    bool three() const { return op == "blend"; }                // dst = b ? a : c
+    bool three() const { return op == "blend" || op == "small" || op == "nonzero"; }                // dst = b ? a : c
 };
 struct vlanes_op        {
     std::string dst; Ty type; Operand index, limit; bool is_signed = false, equal = false;     // while index < limit, or <=
-    struct Same { bool fixed; std::uint64_t number; Operand value; };       // what every lane has: a number, or a value
+    struct Same { bool fixed; std::uint64_t number; Operand value; bool small = false; };       // what every lane has: a number, or a value
     std::vector<Same> pool;
     struct Total { int at; int extreme; bool sign; Operand start; };        // a sum, or the biggest (1) or the smallest (-1)
     std::vector<Total> totals;              // read by the vtotal_op's right after it
     std::vector<lane_step> steps;
     bool writes = false; Operand base;      // the steps can store base[index]
     long long offset = 0;                   // in bytes, of base
+    long long by = 1;                       // from an index to the next one
+    int small_at = -1;                      // the register that has the index as a f64
+    bool search = false;                    // no limit: until a lane leaves
 };
 // same: `while i < n && a[i] == b[i] && a[i] != 0 { i++; }`, 16 bytes at a time (scan_vectors). Gives how many
 // turns are sure to happen; the loop below does what is left. `pointers` are the addresses of the first ones.

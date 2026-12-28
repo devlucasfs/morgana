@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <cstring>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -3359,7 +3361,8 @@ struct LaneMap {
     Code before;
 
     struct Fail {};
-    struct Val { int reg = 0; bool mask = false, inverted = false; std::optional<long long> stride; const binary_op* test = nullptr; int x = 0, y = 0; };
+    struct Val { int reg = 0; bool mask = false, inverted = false; std::optional<long long> stride; const binary_op* test = nullptr; int x = 0, y = 0;
+                 bool small = false; std::uint64_t most = ~0ULL; };      // small: an integer that is in a f64, exact. most: its limit
     struct Jump { std::size_t from, to; };
     static constexpr int full = -1, nobody = -2;
 
@@ -3367,6 +3370,16 @@ struct LaneMap {
     std::vector<Loop> inner;
     std::string i;
     std::size_t leave_at = 0, step_at = 0;
+    long long by = 1;                                                       // what each turn adds to the index
+    int quick = 0, by_constant = 0, by_any = 0;                             // divisions by a number: only the quotient, or the rest
+    int divisions = 0, index_reg = -1, index_small = -1;
+    static constexpr std::uint64_t exact = (1ULL << 52) - 1, short_index = (1ULL << 26) - 1;
+    std::set<std::pair<std::size_t, std::string>> floats, next_floats, whole_only;     // homes that are small
+    std::map<std::pair<std::size_t, std::string>, std::uint64_t> bounds, next_bounds;
+    std::map<std::pair<int, int>, Val> smalls;                              // made from a register, for the lanes of a mask
+    std::map<std::pair<std::size_t, std::string>, int> grown;
+    std::set<std::pair<int, int>> not_zero;                                 // a register, and the lanes that saw it
+    bool search = false;                                                    // see `ahead`
     const storep_op* write = nullptr;
     std::unordered_map<std::string, std::string> base;                      // a copy that can be read from where it was
     std::unordered_map<std::string, std::vector<std::size_t>> stores;       // of a variable, in this loop
@@ -3515,8 +3528,8 @@ struct LaneMap {
             const binary_op* made = st.value.literal ? nullptr : maker(of(st.value.text));
             const bool sum = made && made->op == "add" && (name_of(made->a) == name || name_of(made->b) == name);
             if( name == i ) {
-                const Operand& by = made && name_of(made->a) == name ? made->b : made ? made->a : st.value;
-                if(! sum || ! by.literal || by.text != "1" || loop_of(at[0]) ) fail();
+                const Operand& more = made && name_of(made->a) == name ? made->b : made ? made->a : st.value;
+                if(! sum || ! decimal(more, by) || by < 1 || by > 4096 || loop_of(at[0]) ) fail();
                 step_at = at[0];
                 for( std::size_t r : read ) if( r > step_at ) fail();
                 continue;
@@ -3553,12 +3566,12 @@ struct LaneMap {
         out.pool.push_back({ false, v, {} });
         return -static_cast<int>(out.pool.size());
     }
-    int outsider(const Operand& o) {
-        for( std::size_t k = 0; k < out.pool.size(); k++ ) if( out.pool[k].fixed && out.pool[k].value.text == o.text ) return -static_cast<int>(k) - 1;
+    int outsider(const Operand& o, bool small = false) {
+        for( std::size_t k = 0; k < out.pool.size(); k++ ) if( out.pool[k].fixed && out.pool[k].small == small && out.pool[k].value.text == o.text ) return -static_cast<int>(k) - 1;
         std::size_t many = 0;
         for( const auto& p : out.pool ) many += p.fixed;
         if( many == 8 ) fail();
-        out.pool.push_back({ true, 0, o });
+        out.pool.push_back({ true, 0, o, small });
         return -static_cast<int>(out.pool.size());
     }
     int in_register(int r) { return r >= 0 ? r : add_step("vmovdqu", fresh(), r); }
@@ -3572,7 +3585,7 @@ struct LaneMap {
     }
 
     Val value(const Operand& o) {
-        if( o.literal ) return { constant(bits(o)), false, false, 0, nullptr };
+        if( o.literal ) { Val v{ constant(bits(o)), false, false, 0, nullptr }; v.most = bits(o); return v; }
         const std::string& n = of(o.text);
         if( auto v = vals.find(n); v != vals.end() ) return v->second;
         if( stores.count(n) || ! s.fixed_in(Operand{ n, false }, l) ) fail();       // it isn't written yet
@@ -3581,6 +3594,40 @@ struct LaneMap {
     }
 
     void define(const std::string& name, const Val& v) { vals[name] = v; }
+
+    int lanes_of(int m) { return m == full ? constant(~0ULL) : m; }
+
+    // The same number as a f64. If it has 52 bits or more in a lane of `who`, the group is given up
+    Val as_small(const Val& v, int who) {
+        if( v.small ) return v;
+        Val r{ 0, false, false, v.stride && *v.stride == 0 ? v.stride : std::nullopt, nullptr };
+        r.small = true; r.most = std::min(v.most, exact);
+        if( v.reg < 0 ) {
+            const auto p = out.pool[static_cast<std::size_t>(-v.reg - 1)];
+            if( p.fixed ) { r.reg = outsider(p.value, true); return r; }
+            if( p.number > exact ) fail();
+            const double d = static_cast<double>(p.number);
+            std::uint64_t as = 0;
+            std::memcpy(&as, &d, 8);
+            r.reg = constant(as); r.most = p.number;
+            return r;
+        }
+        if( v.reg == index_reg ) { r.reg = index_small; r.most = short_index; return r; }
+        if( auto f = smalls.find({ v.reg, who }); f != smalls.end() ) return f->second;
+        r.reg = add_step("small", fresh(), v.reg, 0, lanes_of(who));
+        return smalls[{ v.reg, who }] = r;
+    }
+    Val as_whole(const Val& v) {
+        if(! v.small ) return v;
+        Val r = v;
+        r.small = false; r.stride = v.stride && *v.stride == 0 ? v.stride : std::nullopt;
+        r.reg = add_step("whole", fresh(), in_register(v.reg));
+        return r;
+    }
+    bool can_be_small(const Val& v) const {                         // without looking at it
+        if( v.small || (v.reg == index_reg && search) ) return true;
+        return v.reg < 0 && (out.pool[static_cast<std::size_t>(-v.reg - 1)].fixed ? search : out.pool[static_cast<std::size_t>(-v.reg - 1)].number <= exact);
+    }
 
     bool read_at(std::size_t to, const std::string& name) const {
         if( is_total(name) ) return true;
@@ -3605,8 +3652,20 @@ struct LaneMap {
             Val& w = mine->second;
             if( w.reg == v.reg ) continue;
             if( w.mask || v.mask || test < 0 ) fail();
-            const int yes = inverted ? w.reg : v.reg, no = inverted ? v.reg : w.reg;
+            Val a = w, b = v;
+            if( a.small != b.small ) {
+                if( can_be_small(a) && can_be_small(b) ) { a = as_small(a, full); b = as_small(b, full); }
+                else {
+                    // the home of a loop: the next reading has it like the other one
+                    const Loop* here = loop_of(to);
+                    const Val& other = a.small ? b : a;
+                    if( auto h = homes.find(name); here && h != homes.end() && h->second == other.reg && ! whole_only.count({ here->first, name }) ) next_floats.insert({ here->first, name });
+                    a = as_whole(a); b = as_whole(b);
+                }
+            }
+            const int yes = inverted ? a.reg : b.reg, no = inverted ? b.reg : a.reg;
             w = { add_step("blend", fresh(), yes, test, in_register(no)), false, false, std::nullopt, nullptr };
+            w.small = a.small; w.most = std::max(a.most, b.most);
         }
     }
 
@@ -3637,8 +3696,14 @@ struct LaneMap {
                 if(! read_at(to, name) ) continue;
                 auto v = vals.find(name);
                 if( v == vals.end() ) continue;
-                if( v->second.reg != homes[name] ) add_step("blend", homes[name], v->second.reg, who, homes[name]);
-                left[name] = { homes[name], false, false, std::nullopt, nullptr };
+                const bool small = around[name].small;
+                if( v->second.reg != homes[name] ) {
+                    const Val now = small ? as_small(v->second, who) : as_whole(v->second);
+                    add_step("blend", homes[name], now.reg, who, homes[name]);
+                }
+                Val stays{ homes[name], false, false, std::nullopt, nullptr };
+                stays.small = small; stays.most = std::max(around[name].most, v->second.most);
+                left[name] = stays;
             }
             for( const auto& [name, v] : left ) if( read_at(to, name) ) w->second.vals[name] = v;
             if(! whole.count(to) ) add_step("vpor", w->second.mask, w->second.mask, who);
@@ -3652,12 +3717,68 @@ struct LaneMap {
 
     static bool same_for_all(const Val& v) { return v.stride && *v.stride == 0; }
 
+    // With numbers that are small, if it can be done
+    bool small_binary(const binary_op& o, const Val& a, const Val& b) {
+        const std::string& op = o.op;
+        long long c = 0;
+        const bool by_number = o.b.literal && decimal(o.b, c), two = by_number && c > 0 && (c & (c - 1)) == 0;
+        Val r;
+        r.small = true;
+        if( same_for_all(a) && same_for_all(b) ) r.stride = 0;
+        if( op == "urem" || op == "udiv" || op == "srem" || op == "sdiv" ) {
+            if( (by_number && c <= 0) || (two && ! a.small) ) return false;
+            const Val x = as_small(a, mask), y = as_small(b, mask);
+            const int left = in_register(x.reg);
+            divisions++;
+            (by_number ? op[1] == 'r' ? by_constant : quick : by_any)++;
+            if( op[1] == 'r' && by_number && c > 1 ) r.reg = add_step("near", fresh(), left, 0, 0, c);
+            else {
+                if(! by_number && ! not_zero.count({ b.reg, mask }) ) {
+                    if( search && mask == full ) leaves.push_back(add_step("vpcmpeqq", fresh(), in_register(y.reg), constant(0)));
+                    else add_step("nonzero", 0, in_register(y.reg), 0, lanes_of(mask));
+                }
+                r.reg = add_step(op[1] == 'r' ? "rem" : "quot", fresh(), left, y.reg);
+            }
+            r.most = op[1] == 'r' ? std::min(x.most, by_number ? static_cast<std::uint64_t>(c) - 1 : y.most) : x.most;
+            define(o.dst, r);
+            return true;
+        }
+        if( (! a.small && ! b.small && ! search) || ! can_be_small(a) || ! can_be_small(b) ) return false;
+        if( op == "mul" || op == "add" ) {
+            if( search && ! a.small && ! b.small && op == "add" ) return false;
+            Val x = as_small(a, mask), y = as_small(b, mask);
+            const unsigned __int128 most = op == "mul" ? static_cast<unsigned __int128>(x.most) * y.most : static_cast<unsigned __int128>(x.most) + y.most;
+            if( most > exact ) return false;
+            if( x.reg < 0 ) std::swap(x, y);
+            r.reg = add_step(op == "mul" ? "vmulpd" : "vaddpd", fresh(), in_register(x.reg), y.reg);
+            r.most = static_cast<std::uint64_t>(most);
+            define(o.dst, r);
+            return true;
+        }
+        if( is_comparison_op(op) ) {
+            static const std::unordered_map<std::string, int> how = { { "eq", 0 }, { "ne", 4 }, { "ult", 17 }, { "ule", 18 }, { "ugt", 30 }, { "uge", 29 },
+                                                                      { "slt", 17 }, { "sle", 18 }, { "sgt", 30 }, { "sge", 29 } };
+            const Val x = as_small(a, mask), y = as_small(b, mask);
+            Val t;
+            t.mask = true;
+            t.reg = add_step("vcmppd", fresh(), in_register(x.reg), y.reg, 0, how.at(op));
+            if( op == "ne" && by_number && c == 0 ) t.x = a.reg, t.y = 1;                 // see `not_zero`
+            if( op == "eq" && by_number && c == 0 ) t.x = a.reg, t.y = 2;
+            define(o.dst, t);
+            return true;
+        }
+        return false;
+    }
+
     void binary(const binary_op& o, std::size_t k) {
         if(! number(o.operand) ) fail();
         const bool f = is_float(o.operand);
         Val a = value(o.a), b = value(o.b);
         if( a.mask || b.mask ) fail();
         const std::string& op = o.op;
+        if(! f && ! (same_for_all(a) && same_for_all(b) && is_comparison_op(op)) && small_binary(o, a, b) ) return;
+        if( a.small ) a = as_whole(a);
+        if( b.small ) b = as_whole(b);
         const bool same = same_for_all(a) && same_for_all(b);
         Val r;
         if( is_comparison_op(op) ) {
@@ -3727,11 +3848,99 @@ struct LaneMap {
         else if( op == "shr" && by_number && c >= 0 && c < 64 && ! is_signed(o.operand) ) r.reg = shifted("vpsrlq", c);
         else if( op == "udiv" && two )  r.reg = shifted("vpsrlq", log);
         else if( op == "urem" && two )  r.reg = add_step("vpand", fresh(), in_register(a.reg), constant(static_cast<std::uint64_t>(c) - 1));
+        else if( (op == "urem" || op == "udiv" || op == "srem" || op == "sdiv") && ! (by_number && c == 0) ) {
+            fail();
+        }
         else fail();
         define(o.dst, r);
     }
 
+    std::size_t skip = 0;
+    std::vector<int> leaves;                                                // in a search: who has a reason
+    // From k + 1 to a jump out of the loop, only with what is written for who is there. 0: it isn't that
+    std::size_t way_out(std::size_t k) const {
+        for( std::size_t r = k + 1; r < l.last && r < k + 8; r++ ) {
+            if( auto* b = std::get_if<br_op>(&in[r]) ) { const std::size_t to = label(b->target); return to < l.first || to > l.last ? r : 0; }
+            if( ! std::holds_alternative<store_op>(in[r]) && ! std::holds_alternative<load_op>(in[r]) ) return 0;
+        }
+        return 0;
+    }
+
+    // `while d * d <= x { if x % d == 0 { return 0; } d += 2; }`: only the index changes, and each turn only looks for a
+    // reason to leave. Four of them at the same time, while none of them has one: the loop below finds which one it is.
+    bool ahead() {
+        search = true;
+        const std::string top = std::get<label_op>(in[l.first]).name;
+        if( s.jumps.at(top).size() != 1 || ! std::holds_alternative<br_op>(in[l.last]) || l.last - l.first > 80 ) return false;
+        for( const Loop& o : s.loops ) if( o.first > l.first && o.last < l.last ) return false;
+        leave_at = l.first;
+        std::vector<std::pair<std::size_t, std::size_t>> outs;      // not for the lanes
+        bool divides = false;
+        for( std::size_t k = l.first + 1; k < l.last; k++ ) {
+            if( auto* b = std::get_if<branch_op>(&in[k]); b && s.labels.count(b->target) ) if( std::size_t r = way_out(k) ) if( label(b->target) == r + 1 ) outs.push_back({ k + 1, r });
+            long long v = 0;
+            if( auto* b = std::get_if<binary_op>(&in[k]) ) { divides |= (b->op == "urem" || b->op == "udiv" || b->op == "srem" || b->op == "sdiv") && ! decimal(b->b, v); continue; }
+            if( auto* t = label_in(in[k]); t && ! s.labels.count(*t) ) return false;
+            if( ! std::holds_alternative<cast_op>(in[k]) && ! std::holds_alternative<load_op>(in[k]) && ! std::holds_alternative<store_op>(in[k]) && ! std::holds_alternative<alloc_op>(in[k])
+             && ! std::holds_alternative<label_op>(in[k]) && ! std::holds_alternative<br_op>(in[k]) && ! std::holds_alternative<branch_op>(in[k]) ) return false;
+        }
+        if(! divides ) return false;
+        auto aside = [&](std::size_t k) { for( auto [a, b] : outs ) if( k >= a && k <= b ) return true; return false; };
+        try {
+            for( std::size_t k = l.first + 1; k < l.last; k++ ) {
+                auto* st = std::get_if<store_op>(&in[k]);
+                if( st && ! aside(k) && s.allocs.count(st->target) && ! inside(s.defs.at(st->target).front()) ) { if(! i.empty() ) fail(); i = st->target; }
+                each_name(in[k], [&](std::string& n) { for( std::size_t u : s.uses.count(n) ? s.uses.at(n) : std::vector<std::size_t>{} ) if( u <= l.first || u >= l.last ) fail(); }, [](std::string&) {});
+                if( auto* o = std::get_if<load_op>(&in[k]) )        // a name of the loop, read after it
+                    for( std::size_t u = 0; u < in.size(); u++ ) if( u < l.first || u > l.last ) each_name(in[u], [](std::string&) {}, [&](std::string& n) { if( n == o->dst ) fail(); });
+            }
+            if( i.empty() || ! s.plain(i) || ! number(s.allocs.at(i)) || is_float(s.allocs.at(i)) ) fail();
+            copies();
+            for( auto& [name, at] : stores ) at.erase(std::remove_if(at.begin(), at.end(), aside), at.end());
+            for( auto it = stores.begin(); it != stores.end(); ) it = it->second.empty() ? stores.erase(it) : std::next(it);
+            liveness();
+            shared();
+            if(! totals.empty() ) fail();
+            for( std::size_t k = step_at; k < l.last; k++ ) if( label_in(in[k]) ) fail();       // in every turn, and the last thing
+            read_body();
+            if( mask != full || divisions == 0 || leaves.empty() ) fail();
+            int any = leaves[0];
+            for( std::size_t k = 1; k < leaves.size(); k++ ) any = add_step("vpor", fresh(), any, leaves[k]);
+            add_step("leave", 0, any);
+            remove_unused();
+            assign();
+        } catch( const Fail& ) { return false; }
+
+        // the first turns one by one: most searches end there
+        for( int turn = 0; turn < 4; turn++ ) {
+            const std::string mine = tag + "_p" + std::to_string(turn);
+            std::unordered_set<std::string> own, places;
+            for( std::size_t k = l.first + 1; k < l.last; k++ ) {
+                each_name(in[k], [&](std::string& n) { own.insert(n); }, [](std::string&) {});
+                if( auto* b = std::get_if<label_op>(&in[k]) ) places.insert(b->name);
+            }
+            for( std::size_t k = l.first + 1; k < l.last; k++ ) {
+                Instruction copy = in[k];
+                auto rename = [&](std::string& n) { if( own.count(n) ) n += mine; };
+                each_name(copy, rename, rename);
+                if( auto* t = label_in(copy); t && places.count(*t) ) *t += mine;
+                if( auto* b = std::get_if<binary_op>(&copy); b && (b->op == "urem" || b->op == "udiv") && size_of(b->operand) == 8 && size_of(b->result) == 8 ) b->pipelined = true;
+                before.push_back(std::move(copy));
+            }
+        }
+        out.search = true;
+        out.dst   = "ahead" + tag;
+        out.type  = s.allocs.at(i);
+        out.index = Operand{ i, false };
+        out.limit = Operand{ "0", true };
+        out.by    = by;
+        before.push_back(out);
+        before.push_back(store_op{ i, Operand{ out.dst, false } });
+        return true;
+    }
+
     void instruction(std::size_t k) {
+        if( k <= skip && skip ) return;
         Instruction& it = in[k];
         if( auto* lb = std::get_if<label_op>(&it) ) { arrive(k, lb->name); return; }
         if( mask == nobody ) return;                                // no lane gets here
@@ -3740,13 +3949,17 @@ struct LaneMap {
             if( base.count(o->dst) ) return;
             const Val v = value(Operand{ o->src, false });
             if( v.mask ) fail();
-            define(o->dst, { add_step("vmovdqu", fresh(), v.reg), false, false, v.stride, nullptr });
+            Val copy{ add_step("vmovdqu", fresh(), v.reg), false, false, v.stride, nullptr };
+            copy.small = v.small; copy.most = v.most;
+            define(o->dst, copy);
         }
         else if( auto* c = std::get_if<cast_op>(&it) ) {
             if( base.count(c->dst) ) return;
             if(! number(c->from) || ! number(c->to) ) fail();
-            const Val v = value(Operand{ c->src, false });
+            Val v = value(Operand{ c->src, false });
             if( v.mask || is_float(c->from) ) fail();
+            if( v.small && is_float(c->to) ) { define(c->dst, { add_step("vmovdqu", fresh(), v.reg), false, false, same_for_all(v) ? v.stride : std::nullopt, nullptr }); return; }
+            if( v.small ) v = as_whole(v);
             if( is_float(c->to) ) define(c->dst, { add_step(is_signed(c->from) ? "signed" : "unsigned", fresh(), in_register(v.reg)), false, false, same_for_all(v) ? v.stride : std::nullopt, nullptr });
             else define(c->dst, { add_step("vmovdqu", fresh(), v.reg), false, false, v.stride, nullptr });
         }
@@ -3757,7 +3970,7 @@ struct LaneMap {
         else if( auto* st = std::get_if<store_op>(&it) ) { const Val v = value(st->value); if( v.mask ) fail(); vals[st->target] = v; }
         else if( auto* d = std::get_if<deref_op>(&it) ) {
             if( mask != full || d->forced || d->via_lea || ! number(d->type) ) fail();
-            const Val p = value(Operand{ d->src, false });
+            const Val p = as_whole(value(Operand{ d->src, false }));
             if( p.mask ) fail();
             const char* how = ! p.stride ? "gather" : *p.stride == 0 ? "load" : *p.stride == 8 ? "row" : "gather";
             if( how[0] == 'g' && loop_of(k) ) fail();                // four reads and putting them together take longer than the sum
@@ -3767,7 +3980,7 @@ struct LaneMap {
             if( mask != full ) fail();
             const Val v = value(w->value);
             if( v.mask ) fail();
-            add_step("store", 0, in_register(v.reg));
+            add_step("store", 0, in_register(as_whole(v).reg));
         }
         else if( auto* b = std::get_if<br_op>(&it) ) {
             const std::size_t to = label(b->target);
@@ -3777,6 +3990,21 @@ struct LaneMap {
         }
         else if( auto* b = std::get_if<branch_op>(&it) ) {
             const std::size_t to = label(b->target);
+            if( search ) {
+                const Val c = value(Operand{ b->cond, false });
+                if(! c.mask || c.stride ) fail();
+                if( to < l.first || to > l.last ) {                 // if one of them leaves, this group isn't done
+                    if( mask != full ) fail();
+                    leaves.push_back(both(c, b->nonzero));
+                    return;
+                }
+                if( std::size_t r = way_out(k); r && to == r + 1 ) {
+                    if( mask != full ) fail();
+                    leaves.push_back(both(c, ! b->nonzero));
+                    skip = r;
+                    return;
+                }
+            }
             if( to < k ) fail();
             const Val c = value(Operand{ b->cond, false });
             if(! c.mask ) fail();
@@ -3796,6 +4024,7 @@ struct LaneMap {
             // c.reg is true where: the lanes that go, if `nonzero`
             splits[{ go, stay }] = { before, c.reg, b->nonzero == c.inverted };
             splits[{ stay, go }] = { before, c.reg, b->nonzero != c.inverted };
+            if( ! c.test && (c.y == 1 || c.y == 2) ) not_zero.insert({ c.x, (c.y == 1) == b->nonzero ? go : stay });
             leave_for(to, k, go);
             mask = stay;
         }
@@ -3810,7 +4039,7 @@ struct LaneMap {
         if( waiting.count(k) || mask == nobody ) fail();
         const bool alone = mask != full || uneven.count(k);
         if( alone ) next_uneven.insert(k);
-        homes.clear(); around.clear(); even_vals.clear(); even_exit = 0;
+        homes.clear(); around.clear(); even_vals.clear(); even_exit = 0; smalls.clear();
 
         std::unordered_set<std::size_t> exits;
         std::unordered_set<std::string> written;
@@ -3830,6 +4059,12 @@ struct LaneMap {
             if( v != vals.end() && v->second.mask ) fail();
             if( v == vals.end() && ! alone ) continue;
             Val home = v == vals.end() ? Val{ constant(0), false, false, std::nullopt, nullptr } : v->second;
+            const std::pair<std::size_t, std::string> here{ k, name };
+            if( whole_only.count(here) || ! floats.count(here) ) home = as_whole(home);
+            else { home = as_small(home, mask); next_floats.insert(here); }
+            if( v == vals.end() ) home.most = 0;
+            if( auto b = bounds.find(here); b != bounds.end() ) home.most = std::max(home.most, b->second);
+            next_bounds[here] = home.most;
             home.reg = homes[name] = add_step("vmovdqu", fresh(), home.reg);
             if( alone || mixed.count({ k, name }) ) { home.stride = std::nullopt; next_mixed[{ k, name }] = true; }
             around[name] = home;
@@ -3886,7 +4121,16 @@ struct LaneMap {
             if( v == vals.end() || v->second.reg == homes[name] || ! read_at(to, name) ) continue;
             if( v->second.mask ) fail();
             if( v->second.stride != around[name].stride ) next_mixed[{ to, name }] = true;
-            int r = v->second.reg;
+            const std::pair<std::size_t, std::string> here{ to, name };
+            Val now = v->second;
+            if( now.small && ! around[name].small && ! whole_only.count(here) ) next_floats.insert(here);
+            if( ! now.small && around[name].small ) {
+                if( can_be_small(now) ) now = as_small(now, mask);
+                else { whole_only.insert(here); next_floats.erase(here); now = as_small(now, mask); }
+            }
+            else if( now.small && ! around[name].small ) now = as_whole(now);
+            if( now.most > next_bounds[here] ) next_bounds[here] = grown[here]++ < 3 ? now.most : around[name].small ? exact : ~0ULL;
+            int r = now.reg;
             for( const auto& other : homes ) if( other.second == r ) { r = add_step("vmovdqu", fresh(), r); break; }     // it's written here too
             news.push_back({ name, r });
         }
@@ -3902,11 +4146,12 @@ struct LaneMap {
             add_step("any", 0, loop_mask, 0, 0, static_cast<long long>(to));
         }
         mask = nobody;
-        homes.clear();
+        homes.clear(); smalls.clear();
     }
 
     void read_body() {
         out.steps.clear(); out.pool.clear();
+        divisions = quick = by_constant = by_any = 0; skip = 0; leaves.clear();
         vals.clear(); homes.clear(); around.clear(); waiting.clear(); splits.clear();
         next_mixed.clear(); next_uneven.clear(); next_whole.clear(); jumps.clear();
         mask = full; regs = 0; loop_mask = full; even_exit = 0;
@@ -3916,15 +4161,21 @@ struct LaneMap {
             vals[t.name] = { home, false, false, std::nullopt, nullptr };
             out.totals.push_back({ home, t.extreme, t.sign, Operand{ t.name, false } });
         }
-        vals[i] = { add_step("index", fresh()), false, false, 1, nullptr };
+        index_reg = add_step("index", fresh());
+        index_small = add_step("smallindex", fresh());
+        smalls.clear(); not_zero.clear(); next_floats.clear(); next_bounds.clear();
+        vals[i] = { index_reg, false, false, by, nullptr };
         for( std::size_t k = leave_at + 1; k < l.last; k++ ) instruction(k);
         if( uneven != next_uneven ) return;                         // the next reading is another one
         if( mask != full ) fail();
-        for( std::size_t k = 0; k < totals.size(); k++ ) add_step("vmovdqu", out.totals[k].at, vals.at(totals[k].name).reg);
+        for( std::size_t k = 0; k < totals.size(); k++ ) add_step("vmovdqu", out.totals[k].at, as_whole(vals.at(totals[k].name)).reg);
     }
 
     // Registers: two are of the backend
     void assign() {
+        int running = -1;
+        for( auto st = out.steps.begin(); st != out.steps.end(); ++st ) if( st->op == "smallindex" ) { running = st->dst; out.steps.erase(st); break; }
+        out.small_at = running;
         const int n = static_cast<int>(out.steps.size());
         struct Life { int first = 1 << 30, last = -1, writes = 0; };
         std::vector<Life> life(static_cast<std::size_t>(regs));
@@ -3944,6 +4195,7 @@ struct LaneMap {
             if( st.three() ) touch(st.c, k);
         }
         for( const auto& t : out.totals ) life[static_cast<std::size_t>(t.at)] = { -1, n, 2 };
+        if( running >= 0 ) life[static_cast<std::size_t>(running)] = { -1, n, 2 };
         for( auto& v : life ) for( auto [a, b] : loops )            // it's read again in the next turn
             if( v.first <= b && v.last >= a && (v.first < a || v.writes > 1) ) { v.first = std::min(v.first, a); v.last = std::max(v.last, b); }
 
@@ -3964,6 +4216,7 @@ struct LaneMap {
             if( st.three() ) put(st.c);
         }
         for( auto& t : out.totals ) put(t.at);
+        put(out.small_at);
     }
 
     void remove_unused() {
@@ -3985,7 +4238,6 @@ struct LaneMap {
         const std::string top = std::get<label_op>(in[l.first]).name;
         if( s.jumps.at(top).size() != 1 || ! std::holds_alternative<br_op>(in[l.last]) || l.last - l.first > 250 ) return false;
         for( const Loop& o : s.loops ) if( o.first > l.first && o.last < l.last ) inner.push_back(o);
-        if( inner.empty() ) return false;
         for( const auto& a : inner ) for( const auto& b : inner ) if( a.first < b.first && b.first < a.last ) return false;
 
         for( leave_at = l.first + 1; leave_at < l.last && ! std::holds_alternative<branch_op>(in[leave_at]); leave_at++ )
@@ -4018,7 +4270,7 @@ struct LaneMap {
             shared();
             if( write ) {                                           // base + i * 8 + a constant
                 Line at = line(Operand{ of(write->ptr), false }, 0);
-                if( at.times != 8 || at.base.empty() || at.constant != static_cast<int>(at.constant) ) fail();
+                if( at.times != 8 || by != 1 || at.base.empty() || at.constant != static_cast<int>(at.constant) ) fail();
                 out.writes = true;
                 out.base   = Operand{ at.base, false };
                 out.offset = at.constant;
@@ -4026,10 +4278,10 @@ struct LaneMap {
                     if( auto* d = std::get_if<deref_op>(&in[k]) ) if( from(Operand{ d->src, false }, at.base, 0) ) fail();
             }
             bool same = false;
-            for( int round = 0; round < 10 && ! same; round++ ) {
+            for( int round = 0; round < 16 && ! same; round++ ) {
                 read_body();
-                same = round > 0 && mixed == next_mixed && uneven == next_uneven && whole == next_whole;
-                mixed = next_mixed; uneven = next_uneven; whole = next_whole;
+                same = round > 0 && mixed == next_mixed && uneven == next_uneven && whole == next_whole && floats == next_floats && bounds == next_bounds;
+                mixed = next_mixed; floats = next_floats; bounds = next_bounds; uneven = next_uneven; whole = next_whole;
             }
             if(! same ) fail();
 
@@ -4039,12 +4291,14 @@ struct LaneMap {
                 for( const auto& j : jumps ) worth |= j.from > o.first && j.from < o.last && j.to < o.last && j.to != o.first;      // an `if`
                 for( const auto& [name, at] : stores ) if( is_float(s.allocs.at(name)) ) for( std::size_t k : at ) worth |= k > o.first && k < o.last;
             }
-            if(! worth ) fail();
+            worth |= inner.empty() && divisions >= 4;               // a loop inside that was all written
+            if(! worth || (quick && ! by_any) ) fail();             // x / 10 is only a product, one by one
             remove_unused();
             assign();
         } catch( const Fail& ) { return false; }
 
         out.dst   = "lane" + tag;
+        out.by    = by;
         out.type  = s.allocs.at(i);
         out.index = Operand{ i, false };
         out.limit = test->b;
@@ -4068,10 +4322,19 @@ Code turn_lanes(Code in, Size size_of) {
     Shape s(in);
     std::unordered_map<std::size_t, Code> before;
     int n = 0;
+    std::vector<std::size_t> searches;
     for( const Loop& l : s.loops ) {
+        LaneMap<Size> m{ in, s, l, size_of, "_a" + std::to_string(searches.size()) };
+        if( m.ahead() ) { before[l.first] = std::move(m.before); searches.push_back(l.first); }
+    }
+    for( const Loop& l : s.loops ) {
+        bool searched = false;                                  // each one ends when it wants: better inside
+        for( std::size_t at : searches ) searched |= at >= l.first && at <= l.last;
+        if( searched ) continue;
         LaneMap<Size> m{ in, s, l, size_of, "_l" + std::to_string(n) };
         if( m.run() ) { before[l.first] = std::move(m.before); n++; }
     }
+    n += static_cast<int>(searches.size());
     return n ? rebuild(in, before, {}) : in;
 }
 
