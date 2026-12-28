@@ -161,6 +161,8 @@ inline bool decimal(const Operand& o, long long& v) {
 
 // ─────────────────────────────────────────────────────────────
 
+// Every name of a function is another one, and has a point in the end. The passes make names too, and add to the ones
+// they copy: `at` + `_n0_1` can be a variable of the program or the index of a turn, `at.` + `_n0_1` can't.
 inline void unique_names(Code& code) {
     std::unordered_map<std::string, std::string> now;
     std::unordered_map<std::string, int> times;
@@ -171,6 +173,7 @@ inline void unique_names(Code& code) {
             [&](std::string& n) {
                 const std::string old = n;
                 if( int k = times[old]++ ) n += "_u" + std::to_string(k);
+                n += ".";
                 now[old] = n;
             },
             [&](std::string& n) { if( auto f = now.find(n); f != now.end() ) n = f->second; });
