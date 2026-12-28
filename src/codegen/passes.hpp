@@ -64,6 +64,7 @@ struct Options {
     bool vector_scans = false;  // scan_vectors: the backend has `vscan_op`
     bool pairs       = false;   // pair_divisions and quick_divisions: `vdiv_op`, `vhigh_op` and `pipelined`
     bool selects     = true;    // select_values: the backend has `select_op`
+    bool counts      = false;   // count_tests: the backend has `count_op`
     bool lanes       = false;   // turn_lanes: the backend has `vlanes_op`
     std::size_t recursion   = 0;    // unfold_recursion: instructions it can add to a function
     std::size_t vector_maps = 0;    // map_vectors: the backend has `vmap_op`, with this many registers to lose
@@ -120,6 +121,7 @@ inline void each_name(Instruction& ins, Callback<std::string> def, Callback<std:
             for( auto& p : o.pool )   if( p.fixed ) operand(p.value);
             for( auto& t : o.totals ) if( t.extreme ) operand(t.start);
         }
+        else if constexpr( std::is_same_v<T, count_op> ) { operand(o.value); operand(o.a); operand(o.b); }
         else if constexpr( std::is_same_v<T, select_op> ) { use(o.cond); operand(o.a); operand(o.b); }
         else {
             if constexpr( std::is_same_v<T, call_indirect_op> ) use(o.target);
@@ -451,6 +453,7 @@ struct Shape {
         else if( auto* o = std::get_if<cast_op>(&ins) )    types.emplace(o->dst, o->to);
         else if( auto* o = std::get_if<deref_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<select_op>(&ins) )  types.emplace(o->dst, o->type);
+        else if( auto* o = std::get_if<count_op>(&ins) )   types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vmap_op>(&ins) )    types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vlanes_op>(&ins) )  types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<vscan_op>(&ins) )   types.emplace(o->dst, o->type);
@@ -942,7 +945,7 @@ Code reduce_products(Code in, Size size_of) {
 // the smallest) of two: `if x > r { r = x; }`. x86_64 has that, NaN included: `fgreater a, b` is a > b ? a : b.
 // ─────────────────────────────────────────────────────────────
 template<class Size>
-Code select_values(Code in, Size size_of, bool pairs) {
+Code select_values(Code in, Size size_of, bool pairs, const std::string& round = "") {
     constexpr int max_ops = 3;
     Shape s(in);
     std::unordered_map<std::size_t, Code> before;
@@ -950,7 +953,7 @@ Code select_values(Code in, Size size_of, bool pairs) {
     int n = 0;
 
     auto cheap = [](const Instruction& i) {
-        if( std::holds_alternative<cast_op>(i) ) return true;
+        if( std::holds_alternative<cast_op>(i) || std::holds_alternative<select_op>(i) ) return true;
         auto* b = std::get_if<binary_op>(&i);
         if(! b ) return false;
         long long v = 0;
@@ -988,6 +991,18 @@ Code select_values(Code in, Size size_of, bool pairs) {
         auto* l = k < in.size() ? std::get_if<label_op>(&in[k]) : nullptr;
         return l ? &l->name : nullptr;
     };
+    // is the store at `d` the one of `if v > x { x = v; }`?
+    auto most = [&](std::size_t d, const std::string& x) {
+        const auto* st = std::get_if<store_op>(&in[d]);
+        if(! st || st->value.literal ) return false;
+        std::size_t k = d;
+        while( k-- > 1 && std::holds_alternative<load_op>(in[k]) );
+        const auto* go = std::get_if<branch_op>(&in[k]);
+        const auto* c  = go ? std::get_if<binary_op>(&in[k - 1]) : nullptr;
+        if(! c || c->dst != go->cond || c->a.literal || c->b.literal ) return false;
+        const std::string v = s.root(st->value.text), p = s.root(c->a.text), q = s.root(c->b.text);
+        return (p == x && q == v) || (p == v && q == x);
+    };
 
     for( std::size_t i = 1; i + 3 < in.size(); i++ ) {
         auto* cmp = std::get_if<binary_op>(&in[i]);
@@ -1014,7 +1029,7 @@ Code select_values(Code in, Size size_of, bool pairs) {
                 if(! other.literal && to == s.root(other.text) ) break;
             }
             if(! holds ) continue;
-            const std::string dst = "sel_" + std::to_string(n++);
+            const std::string dst = "sel_" + round + std::to_string(n++);
             before[k + 1] = { binary_op{ dst, (cmp->op == "fgt") == first ? "fgreater" : "fsmaller", cmp->operand, cmp->operand, st->value, other },
                               store_op{ x, Operand{ dst, false } } };
             for( std::size_t b = i; b <= k; b++ ) if(! std::holds_alternative<load_op>(in[b]) ) gone.insert(b);
@@ -1050,7 +1065,11 @@ Code select_values(Code in, Size size_of, bool pairs) {
             auto is = [&](const Operand& o, const std::string& r) { return ! o.literal && s.root(o.text) == r; };
             const std::string v = s.root(yes.text);
             bool runs = false;
-            for( const Loop& l : s.loops ) runs |= l.first < i && i < l.last && s.defs[x].front() < l.first;
+            for( const Loop& l : s.loops ) {
+                bool only = l.first < i && i < l.last && s.defs[x].front() < l.first;
+                for( std::size_t d : s.defs[x] ) only &= d < l.first || d > l.last || most(d, x);       // with another store, it goes down too
+                runs |= only;
+            }
             if( runs && ((is(cmp->a, x) && is(cmp->b, v)) || (is(cmp->a, v) && is(cmp->b, x))) ) continue;
         }
         // Picking the next address by looking at memory: with a jump the processor goes on with its
@@ -1068,9 +1087,9 @@ Code select_values(Code in, Size size_of, bool pairs) {
         Code code;
         for( std::size_t k = i + 2; k <= end; k++ )
             if( std::holds_alternative<load_op>(in[k]) || std::holds_alternative<binary_op>(in[k])
-                || std::holds_alternative<cast_op>(in[k]) ) code.push_back(in[k]);
+                || std::holds_alternative<cast_op>(in[k]) || std::holds_alternative<select_op>(in[k]) ) code.push_back(in[k]);
         for( std::size_t k = from; k <= i; k++ ) code.push_back(in[k]);
-        const std::string dst = "sel_" + std::to_string(n++);
+        const std::string dst = "sel_" + round + std::to_string(n++);
         code.push_back(select_op{ dst, type->second, cmp->dst, yes, no });
         code.push_back(store_op{ x, Operand{ dst, false } });
 
@@ -1081,6 +1100,95 @@ Code select_values(Code in, Size size_of, bool pairs) {
         i = end;
     }
     return gone.empty() ? in : rebuild(in, before, gone);
+}
+
+// ─────────────────────────────────────────────────────────────
+//     n = n + (a < b)   ->   one instruction after the comparison: the carry
+// ─────────────────────────────────────────────────────────────
+template<class Size>
+void count_tests(Code& in, Size size_of) {
+    Shape s(in, false);
+    auto once = [&](const std::string& n) { return s.plain(n) && s.defs[n].size() == 1 && s.uses[n].size() == 1 && ! s.allocs.count(n); };
+    for( std::size_t i = 0; i < in.size(); i++ ) {
+        auto* sum = std::get_if<binary_op>(&in[i]);
+        if(! sum || sum->op != "add" || size_of(sum->operand) != 8 || is_float(sum->operand) ) continue;
+        for( const bool second : { true, false } ) {
+            const Operand& test = second ? sum->b : sum->a;
+            if( test.literal || ! once(s.root(test.text)) ) continue;
+            const auto* c = std::get_if<cast_op>(&in[s.defs[s.root(test.text)][0]]);
+            if(! c || size_of(c->from) != 1 || size_of(c->to) != 8 || is_float(c->to) || ! once(s.root(c->src)) ) continue;
+            const std::size_t at = s.defs[s.root(c->src)][0];
+            const auto* cmp = std::get_if<binary_op>(&in[at]);
+            if(! cmp || size_of(cmp->operand) != 8 || is_float(cmp->operand) || (cmp->op != "ult" && cmp->op != "ugt") || at > i ) continue;
+            bool same = true;                                   // is what it compares still there?
+            for( const Operand* o : { &cmp->a, &cmp->b } ) {
+                if( o->literal ) continue;
+                const std::string r = s.root(o->text);
+                same &= s.plain(r);
+                for( std::size_t d : s.defs[r] ) same &= d < at || d > i;
+            }
+            for( std::size_t k = at; k < i && same; k++ ) same &= ! std::holds_alternative<label_op>(in[k]) && ! label_in(in[k]);
+            if(! same ) continue;
+            const bool less = cmp->op == "ult";
+            const Operand value = second ? sum->a : sum->b;
+            in[i] = count_op{ sum->dst, sum->result, value, less ? cmp->a : cmp->b, less ? cmp->b : cmp->a };
+            break;
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//     n = n + (a && b)   ->   if a { n = n + b; }
+//
+// `a && b` is a variable, that has `a` when `b` isn't asked: then it is 0, and nothing changes.
+// ─────────────────────────────────────────────────────────────
+template<class Size>
+Code skip_zeros(Code in, Size size_of) {
+    Shape s(in, false);
+    std::unordered_map<std::size_t, Code> before;
+    std::unordered_set<std::size_t> gone;
+    for( std::size_t i = 1; i + 1 < in.size(); i++ ) {
+        const auto* go = std::get_if<branch_op>(&in[i]);
+        const auto* st = std::get_if<store_op>(&in[i - 1]);
+        if(! go || ! st || go->nonzero || st->value.literal || s.root(st->value.text) != s.root(go->cond) ) continue;
+        const std::string t = s.root(st->target);
+        auto to = s.labels.find(go->target);
+        if( to == s.labels.end() || to->second < i || s.jumps[go->target].size() != 1 || ! s.allocs.count(t) || ! s.plain(t) || s.writes[t].size() != 2 ) continue;
+        const std::size_t join = to->second;
+        if(! std::holds_alternative<store_op>(in[join - 1]) || s.root(std::get<store_op>(in[join - 1]).target) != t ) continue;
+
+        // t is only read by a cast, that is only added to a variable
+        std::vector<std::string> made;
+        std::size_t k = join + 1, end = 0;
+        std::string n;
+        for( ; k < in.size() && k < join + 6 && ! end; k++ ) {
+            if( std::holds_alternative<load_op>(in[k]) ) continue;
+            if( auto* c = std::get_if<cast_op>(&in[k]); c && made.empty() && s.root(c->src) == t && size_of(c->from) == 1 && ! is_float(c->to) ) { made.push_back(c->dst); continue; }
+            if( auto* b = std::get_if<binary_op>(&in[k]); b && made.size() == 1 && b->op == "add" && ! b->a.literal && ! b->b.literal ) {
+                const bool first = s.root(b->a.text) == made[0];
+                if(! first && s.root(b->b.text) != made[0] ) break;
+                n = s.root(first ? b->b.text : b->a.text);
+                made.push_back(b->dst);
+                continue;
+            }
+            auto* w = std::get_if<store_op>(&in[k]);
+            if(! w || made.size() != 2 || w->value.literal || s.root(w->value.text) != made[1] || s.root(w->target) != n || ! s.allocs.count(n) || ! s.plain(n) ) break;
+            end = k;
+        }
+        if(! end || s.reads[t].size() != 1 ) continue;
+        bool ok = true;
+        for( const auto& m : made ) ok &= s.uses[m].size() == 1 && s.plain(m);
+        for( std::size_t q = join + 1; q <= end; q++ ) if( auto* l = std::get_if<load_op>(&in[q]) ) {      // nothing below reads these
+            for( std::size_t v = end + 1; v < in.size() && ok; v++ ) each_name(in[v], [](std::string&) {}, [&](std::string& x) { ok &= x != l->dst; });
+        }
+        if(! ok ) continue;
+        Code moved;
+        for( std::size_t q = join + 1; q <= end; q++ ) { moved.push_back(in[q]); gone.insert(q); }
+        before[join] = std::move(moved);
+        gone.insert(i - 1);
+        i = end;
+    }
+    return before.empty() ? in : rebuild(in, before, gone);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -4998,6 +5106,7 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     simplify();
     code = unfold_recursion(std::move(code), entrypoint, opt);
     simplify();
+    if( opt.counts ) { code = skip_zeros(std::move(code), size_of); simplify(); }
     if( opt.unrolls ) for( int k = 0; k < 24 && unfold_loops(code, size_of, k); k++ ) simplify();
     if( opt.unrolls ) {                                         // the vectors compare places by name
         code = share_values(std::move(code));
@@ -5024,6 +5133,9 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     if( opt.selects ) {
         code = select_values(std::move(code), size_of, opt.pairs);
         remove_dead(code);
+        code = select_values(std::move(code), size_of, opt.pairs, "in_");       // an `if` that had one inside
+        remove_dead(code);
+        if( opt.counts ) { count_tests(code, size_of); remove_dead(code); }
     }
     if( opt.pairs ) code = delay_work(std::move(code), size_of);
     code = rotate_loops(std::move(code));

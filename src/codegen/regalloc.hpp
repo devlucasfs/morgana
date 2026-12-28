@@ -271,6 +271,7 @@ public:
                 op_a[i] = slot_of(o->a); op_b[i] = slot_of(o->b);
                 result(o->dst, o->result);
             }
+            else if( auto* o = std::get_if<count_op>(&it) ) { read(i, o->value); read(i, o->a); read(i, o->b); result(o->dst, o->type); }
             else if( auto* o = std::get_if<vsum_op>(&it) ) { read(i, o->ptr); read(i, o->count); result(o->dst, o->type); }
             else if( auto* o = std::get_if<vscan_op>(&it) ) {
                 for( const auto& a : o->pointers ) read(i, a);

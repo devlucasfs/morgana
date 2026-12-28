@@ -220,6 +220,8 @@ struct branch_op        { std::string cond, target; bool nonzero; };
 struct binary_op        { std::string dst, op; Ty operand, result; Operand a, b; bool pipelined = false; };   // pipelined: see quick_divisions
 // made by the optimizer, never by the parser: cond ? a : b
 struct select_op        { std::string dst; Ty type; std::string cond; Operand a, b; };
+// same: dst = value + (a < b ? 1 : 0), without sign (count_tests)
+struct count_op         { std::string dst; Ty type; Operand value, a, b; };
 // same: sum of `count` 8-byte integers, a multiple of eight
 struct vsum_op          { std::string dst; Ty type; Operand ptr, count; };
 // same: `while i < n { out[i] = f(a[i + c], ...); i++; }` over integers, 16 bytes at a time (map_vectors).
@@ -332,7 +334,7 @@ E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
 E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(str_op) \
-E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(vsum_op) E(vlanes_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
+E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(count_op) E(vsum_op) E(vlanes_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
 
 #define X(id) , id
 using Instruction = std::variant<std::monostate INSTRUCTION_SET(X)>;

@@ -113,6 +113,10 @@ public:
         throw std::runtime_error("select is not supported by this target");
     }
 
+    virtual void count_op(count_op_t) {
+        throw std::runtime_error("count is not supported by this target");
+    }
+
     virtual void vsum_op(vsum_op_t) {
         throw std::runtime_error("vsum is not supported by this target");
     }

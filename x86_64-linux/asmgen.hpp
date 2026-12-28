@@ -1358,7 +1358,7 @@ public:
 
         ir_passes::optimize_program(ins, entrypoint, [](const Ty& t) { return size_of(t); },
                                     ir_passes::Options{ .casts = true, .unrolls = true, .vector_sums = true, .vector_scans = abi().vmap_registers > 0,
-                                                        .pairs = abi().vmap_registers > 0, .selects = true, .lanes = abi().vmap_registers > 0, .recursion = 100,
+                                                        .pairs = abi().vmap_registers > 0, .selects = true, .counts = abi().vmap_registers > 0, .lanes = abi().vmap_registers > 0, .recursion = 100,
                                                         .vector_maps = abi().vmap_registers });
         prog = &ins;
     }
@@ -1516,7 +1516,7 @@ public:
                   && ! std::holds_alternative<struct ret_op>(i) && ! std::holds_alternative<struct label_op>(i) && ! std::holds_alternative<struct br_op>(i)
                   && ! std::holds_alternative<struct branch_op>(i) && ! std::holds_alternative<struct select_op>(i) && ! std::holds_alternative<struct str_op>(i)
                   && ! std::holds_alternative<struct destroyer_op>(i) && ! std::holds_alternative<struct syscall_op>(i) && ! std::holds_alternative<struct vsum_op>(i)
-                  && ! std::holds_alternative<struct vmap_op>(i) && ! std::holds_alternative<struct vlanes_op>(i) && ! std::holds_alternative<struct vtotal_op>(i) && ! std::holds_alternative<struct vscan_op>(i)
+                  && ! std::holds_alternative<struct vmap_op>(i) && ! std::holds_alternative<struct vlanes_op>(i) && ! std::holds_alternative<struct count_op>(i) && ! std::holds_alternative<struct vtotal_op>(i) && ! std::holds_alternative<struct vscan_op>(i)
                   && ! std::holds_alternative<struct prefetch_op>(i) && ! std::holds_alternative<struct vreverse_op>(i) && ! std::holds_alternative<struct vshift_op>(i) && ! std::holds_alternative<struct vdiv_op>(i) && ! std::holds_alternative<struct vhigh_op>(i)
                   && ! std::holds_alternative<std::monostate>(i) ) return false;
         }
@@ -2728,6 +2728,17 @@ public:
 
     // `map_vectors`: the loop of `op.steps`, that ends with the new index in rcx
     // Every operand goes to the stack first. rcx: the index of the first lane, rdx: the limit, r8: where base[index] is
+    void count_op(count_op_t op) override {
+        load_operand(RAX, op.value);
+        auto where = [&](const Operand& o, R r) { const Entry* e = entry(o); if( e && ! e->addr && gpr_of(*e) >= 0 ) return rn(static_cast<R>(e->reg), 8); load_operand(r, o); return rn(r, 8); };
+        const std::string a = where(op.a, RCX), b = where(op.b, RDX);
+        I("cmpq", b, a);
+        I("adcq", "$0", "%rax");
+        Entry d = make_result(op.type);
+        put(RAX, d);
+        vars[op.dst] = d;
+    }
+
     void vlanes_op(vlanes_op_t op) override {
         const std::string l = ".LL" + std::to_string(func) + "_" + std::to_string(pc), done = l + "_done", out = l + "_out";
         auto yn = [](int x) { return "%ymm" + std::to_string(x); };

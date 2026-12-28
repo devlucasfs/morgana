@@ -124,6 +124,7 @@ void codegen(std::string target, FILE *output, Ins ins) {
         inline_it(binary_op);
         inline_it(cast_op);
         inline_it(select_op);
+        inline_it(count_op);
         inline_it(vsum_op);
         inline_it(vlanes_op);
         inline_it(vmap_op);
