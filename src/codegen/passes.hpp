@@ -561,6 +561,17 @@ inline Code unfold_recursion(Code in, const std::string& entrypoint, const Optio
                 const bool looks = (! test->a.literal && s.root(test->a.text) == p) || (! test->b.literal && s.root(test->b.text) == p);
                 if( looks ) same &= ! call->args[k].literal && s.root(call->args[k].text) == p;
             }
+            // unless there is another test, of something that changes: `if m == 0 {...} if x == 0 {...} f(m, x - 1)`
+            for( std::size_t j = i + 2; j + 1 < in.size() && same; j++ ) {
+                const auto* other = std::get_if<binary_op>(&in[j]);
+                const auto* go = std::get_if<branch_op>(&in[j + 1]);
+                if(! other || ! go || other->dst != go->cond ) continue;
+                for( std::size_t k = 0; k < names->args.size(); k++ ) {
+                    const std::string& p = names->args[k].name;
+                    const bool looks = (! other->a.literal && s.root(other->a.text) == p) || (! other->b.literal && s.root(other->b.text) == p);
+                    if( looks ) same &= ! call->args[k].literal && s.root(call->args[k].text) == p;
+                }
+            }
             if( same ) return in;
         }
         break;
@@ -5091,6 +5102,160 @@ void drop_casts(Code& in, Size size_of) {
     }
 }
 
+// ─────────────────────────────────────────────────────────────
+// Is a variable 0? What is true in all the ways to a place is known there, copies too, and a test that was already
+// answered goes away. A call that passes something that isn't 0 says it, for a function that starts with that test.
+// ─────────────────────────────────────────────────────────────
+template<class Size>
+void answered_tests(Code& in, Size size_of) {
+    Shape s(in, false);
+    if( in.size() > 4000 ) return;
+    using Facts = std::map<std::string, bool>;                  // is it 0?
+    std::unordered_map<std::string, Facts> at;                  // of a label. Without one, nothing got there yet
+    struct Test { std::string name; bool equal; };
+    bool changed = false;
+
+    auto whole = [&](const Ty& t) { return scalar(t) && ! is_float(t) && ! is_wide(t) && ! is_vec(t); };
+    auto meet = [&](const std::string& label, const Facts& now) {
+        auto known = at.find(label);
+        if( known == at.end() ) { at[label] = now; changed = true; return; }
+        for( auto f = known->second.begin(); f != known->second.end(); ) {
+            auto n = now.find(f->first);
+            if( n == now.end() || n->second != f->second ) { f = known->second.erase(f); changed = true; }
+            else ++f;
+        }
+    };
+    auto read = [&](bool last) {
+        Facts now;
+        std::map<std::string, Test> tests;
+        bool here = true;                                       // does anything get here?
+        auto written = [&](const std::string& x) {
+            now.erase(x);
+            for( auto t = tests.begin(); t != tests.end(); ) t = t->second.name == x || t->first == x ? tests.erase(t) : std::next(t);
+        };
+        for( std::size_t k = 0; k < in.size(); k++ ) {
+            if( auto* l = std::get_if<label_op>(&in[k]) ) {
+                if( here ) meet(l->name, now);
+                auto known = at.find(l->name);
+                here = known != at.end();
+                now = here ? known->second : Facts{};
+                tests.clear();
+                if( ! here && last ) in[k] = std::monostate{};
+                continue;
+            }
+            if(! here ) {                                       // nothing gets here anymore
+                if( last && ! std::holds_alternative<alloc_op>(in[k]) && ! std::holds_alternative<epilogue>(in[k]) ) in[k] = std::monostate{};
+                continue;
+            }
+            if( auto* st = std::get_if<store_op>(&in[k]) ) {
+                const std::string x = s.root(st->target);
+                std::optional<bool> zero;
+                long long v = 0;
+                if( decimal(st->value, v) ) { if( v < 128 ) zero = v == 0; }
+                else if(! st->value.literal ) {
+                    const std::string y = s.root(st->value.text);
+                    auto f = now.find(y);
+                    auto a = s.types.find(x), b = s.types.find(y);
+                    if( f != now.end() && a != s.types.end() && b != s.types.end() && a->second.kind == b->second.kind ) zero = f->second;
+                }
+                written(x);
+                if( zero && s.plain(x) && s.types.count(x) && whole(s.types.at(x)) ) now[x] = *zero;
+                continue;
+            }
+            if( auto* b = std::get_if<br_op>(&in[k]) ) { meet(b->target, now); here = false; continue; }
+            if( std::holds_alternative<ret_op>(in[k]) ) { here = false; continue; }
+            if( auto* b = std::get_if<branch_op>(&in[k]) ) {
+                auto t = tests.find(s.root(b->cond));
+                if( t == tests.end() ) { meet(b->target, now); continue; }
+                const Test test = t->second;
+                const bool zero = b->nonzero == test.equal;     // when it jumps
+                auto f = now.find(test.name);
+                if( f != now.end() ) {
+                    const bool jumps = f->second == zero;
+                    if( jumps ) { meet(b->target, now); here = false; }
+                    if( last ) { if( jumps ) in[k] = br_op{ b->target }; else in[k] = std::monostate{}; }
+                    continue;
+                }
+                Facts there = now;
+                there[test.name] = zero;
+                meet(b->target, there);
+                now[test.name] = ! zero;
+                continue;
+            }
+            if( auto* c = std::get_if<call_op>(&in[k]); c && last ) {
+                c->not_zero = 0;
+                for( std::size_t a = 0; a < c->args.size() && a < 32; a++ ) {
+                    long long v = 0;
+                    if( c->args[a].literal ) { if( decimal(c->args[a], v) && v > 0 && v < 128 ) c->not_zero |= 1u << a; continue; }
+                    auto f = now.find(s.root(c->args[a].text));
+                    if( f != now.end() && ! f->second ) c->not_zero |= 1u << a;
+                }
+            }
+            if( std::holds_alternative<load_op>(in[k]) || std::holds_alternative<destroyer_op>(in[k]) ) continue;
+            each_name(in[k], [&](std::string& d) { written(d); }, [](std::string&) {});
+            if( auto* b = std::get_if<binary_op>(&in[k]); b && (b->op == "eq" || b->op == "ne") && ! b->a.literal && b->b.literal && whole(b->operand) ) {
+                const std::string x = s.root(b->a.text);
+                auto t = s.types.find(x);
+                long long v = 1;
+                if( decimal(b->b, v) && v == 0 && s.plain(x) && t != s.types.end() && whole(t->second) && size_of(t->second) == size_of(b->operand) ) tests[b->dst] = { x, b->op == "eq" };
+            }
+        }
+    };
+    for( int round = 0; round < 20; round++ ) {
+        changed = false;
+        read(false);
+        if(! changed ) { read(true); break; }
+    }
+
+    // jnz a; br b:   ->   jz b; br a    when `b` is above: going around takes one jump, not two
+    std::unordered_map<std::string, std::size_t> labels;
+    for( std::size_t k = 0; k < in.size(); k++ ) {
+        if( auto* l = std::get_if<label_op>(&in[k]) ) { labels[l->name] = k; continue; }
+        auto* b = std::get_if<branch_op>(&in[k]);
+        auto* o = b && k + 1 < in.size() ? std::get_if<br_op>(&in[k + 1]) : nullptr;
+        if(! o || ! labels.count(o->target) ) continue;
+        std::swap(b->target, o->target);
+        b->nonzero = ! b->nonzero;
+    }
+
+    // a short block that nothing falls into goes to the place of the last jump to it
+    in.erase(std::remove_if(in.begin(), in.end(), [](const Instruction& i) { return std::holds_alternative<std::monostate>(i); }), in.end());
+    auto leaves = [&](std::size_t k) { return std::holds_alternative<br_op>(in[k]) || std::holds_alternative<ret_op>(in[k]); };
+    for( std::size_t k = 2; k + 2 < in.size(); k++ ) {
+        const auto* l = std::get_if<label_op>(&in[k]);
+        if(! l || ! leaves(k - 1) ) continue;
+        std::size_t end = k + 1;
+        while( end + 1 < in.size() && end - k < 10 && ! label_in(in[end]) && ! std::holds_alternative<label_op>(in[end]) && ! std::holds_alternative<ret_op>(in[end]) ) end++;
+        if(! std::holds_alternative<br_op>(in[end]) ) continue;
+        std::size_t from = 0;
+        bool above = false;                                     // the top of a loop stays
+        for( std::size_t q = 0; q < in.size(); q++ ) {
+            const auto* b = std::get_if<br_op>(&in[q]);
+            if( b && b->target == l->name && q > end ) from = q;
+            if( q > k && q <= end ) if( auto* t = label_in(in[q]) ) above |= *t == l->name;
+        }
+        if(! from || above ) continue;
+        std::unordered_set<std::string> own;                    // what it makes has to be above what reads it
+        for( std::size_t q = k; q <= end; q++ ) each_name(in[q], [&](std::string& d) { own.insert(d); }, [](std::string&) {});
+        bool ok = true;
+        for( std::size_t q = end + 1; q < from; q++ ) each_name(in[q], [](std::string&) {}, [&](std::string& u) { ok &= ! own.count(u); });
+        if(! ok ) continue;
+        Code block(in.begin() + static_cast<std::ptrdiff_t>(k), in.begin() + static_cast<std::ptrdiff_t>(end) + 1), out;
+        for( std::size_t q = 0; q < in.size(); q++ ) {
+            if( q >= k && q <= end ) continue;
+            if( q == from ) { for( auto& b : block ) out.push_back(b); continue; }
+            out.push_back(in[q]);
+        }
+        in = std::move(out);
+        k--;
+    }
+    for( std::size_t k = 0; k + 1 < in.size(); k++ ) {
+        auto* b = std::get_if<br_op>(&in[k]);
+        auto* l = std::get_if<label_op>(&in[k + 1]);
+        if( b && l && b->target == l->name ) in[k] = std::monostate{};
+    }
+}
+
 template<class Size>
 Code optimize_function(Code code, const std::string& entrypoint, Size size_of, const Options& opt = { true, true }) {
     for( const auto& i : code ) if( physical(i) ) return code;
@@ -5146,6 +5311,7 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     remove_dead(code);
     if( opt.casts ) drop_casts(code, size_of);
     if( opt.pairs ) code = pair_divisions(std::move(code), size_of);
+    if( opt.counts ) { answered_tests(code, size_of); remove_dead(code); }
     return code;
 }
 

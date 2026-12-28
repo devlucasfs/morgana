@@ -1428,8 +1428,11 @@ public:
         }
         for( std::size_t i = 0; i < body.size(); i++ ) {
             auto* call = std::get_if<struct call_op>(&body[i]);
-            if( call && holds[i] && resolve(call->callee) == current && call->args.size() == params.size()
-                && ! call->args[at].literal && s.root(call->args[at].text) == p ) known_calls.insert(fn_first + i);
+            if(! call || resolve(call->callee) != current || call->args.size() != params.size() ) continue;
+            const bool passes = holds[i] && ! call->args[at].literal && s.root(call->args[at].text) == p;
+            // the test is for 0, and it goes on with anything else
+            const bool other  = at < 32 && (call->not_zero >> at & 1) && cmp.b.text == "0" && (cmp.op == "eq" || cmp.op == "ne") && (cmp.op == "eq") != branch.nonzero;
+            if( passes || other ) known_calls.insert(fn_first + i);
         }
     }
 

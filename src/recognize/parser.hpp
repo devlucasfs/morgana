@@ -207,7 +207,8 @@ struct move_op          { std::string dst, src; };
 struct load_op          { std::string dst, src; };
 struct pack_op          { std::string dst; Ty type; std::vector<std::string> elements; };
 // types: one per argument, so that the codegen knows what a literal is
-struct call_op          { std::string dst; Ty ret; std::string callee; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
+// not_zero: a bit for each argument that is known not to be 0 (answered_tests)
+struct call_op          { std::string dst; Ty ret; std::string callee; std::vector<Operand> args; bool sret; std::vector<Ty> types; unsigned not_zero = 0; };
 struct call_indirect_op { std::string dst; Ty ret; std::string target; bool via_lea; std::vector<Operand> args; bool sret; std::vector<Ty> types; };
 // forced: `volatile`. The read is done as many times as it's written, and in that order
 struct deref_op         { std::string dst; Ty type; std::string src; bool via_lea; bool forced = false; };
