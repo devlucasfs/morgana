@@ -1555,6 +1555,7 @@ public:
         known_calls.clear();
 
         stack_sz = 0, vscratch = 0, out_area = 0;
+        needs_frame = false;
         current  = prologue.identifier;
         vars.clear();
         param_slots.clear();
@@ -1657,6 +1658,7 @@ public:
     }
 
     // Writes the function around its body, with the cheapest prologue that works.
+    bool needs_frame = false;           // an `asm` can call a function: rsp has to be where they want it
     void finish_frame() {
         std::string body = close_body();
         const std::vector<int> xmms = changed_xmm(body);
@@ -1664,7 +1666,7 @@ public:
         long xmm_at = 0;                                        // the lowest of them: from rbp, or from rsp without a frame
 
         const auto& saved = plan.used_saved;
-        const bool frame = ! rbp_is_free && body.find("%rbp") != std::string::npos;
+        const bool frame = ! rbp_is_free && (needs_frame || body.find("%rbp") != std::string::npos);
         const bool calls = body.find("\tcall ") != std::string::npos;
         const std::size_t room = 16 * xmms.size();
         std::size_t pad = frame || (! calls && ! room) ? 0
@@ -2048,6 +2050,134 @@ public:
 
         Entry d = make_result(op.type);
         put(out, d);
+        vars[op.dst] = d;
+    }
+
+    // al, ax, eax and rax are the same one. xmm<k> and ymm<k> are XMM + k.
+    static int asm_register(std::string n, bool operand) {
+        if(! n.empty() && n[0] == '%' ) n.erase(0, 1);
+        for( auto& ch : n ) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        for( int r = RAX; r <= RBP; r++ )
+            for( std::size_t size : { 8, 4, 2, 1 } )
+                if( rn(static_cast<R>(r), size) == "%" + n ) {
+                    if( r == RBP ) throw std::runtime_error("codegen: asm: `" + n + "` belongs to the frame of the function");
+                    return r;
+                }
+        if( n == "rsp" || n == "esp" || n == "sp" || n == "spl" ) throw std::runtime_error("codegen: asm: `" + n + "` belongs to the stack of the function");
+        const std::string kind = n.substr(0, 3), number = n.size() > 3 ? n.substr(3) : "";
+        if( (kind == "xmm" || (kind == "ymm" && ! operand)) && ! number.empty() && number.size() < 3 && number.find_first_not_of("0123456789") == std::string::npos && std::stoi(number) < 16 )
+            return XMM + std::stoi(number);
+        if(! operand ) {
+            for( const char* h : { "ah", "bh", "ch", "dh" } ) if( n == h ) return n[0] == 'a' ? RAX : n[0] == 'b' ? RBX : n[0] == 'c' ? RCX : RDX;
+            for( const char* o : { "memory", "flags", "cc", "mxcsr" } ) if( n == o ) return -1;
+            for( const char* o : { "mm", "st", "k" } )      // nothing is ever kept in these
+                if( const std::size_t l = std::strlen(o); n.size() == l + 1 && n.compare(0, l, o) == 0 && n[l] >= '0' && n[l] <= '7' ) return -1;
+        }
+        throw std::runtime_error("codegen: asm: there is no register `" + n + "` in x86_64");
+    }
+
+    // What it gets is loaded right before, and what it makes is stored right after: a call loses all the registers that
+    // are given away here first. One that a call would keep is saved around it.
+    void asm_op(asm_op_t op) override {
+        const Abi& a = abi();
+        std::vector<int> general{ RCX, RDX }, vectors;
+        for( int r : a.pools.volatile_ ) if( r < XMM ) general.push_back(r);
+        for( int r : { R10, RAX } ) general.push_back(r);
+        for( int r : a.pools.saved ) if( r != RBP ) general.push_back(r);
+        for( int x = 0; x < 16; x++ ) vectors.push_back(XMM + x);
+        const AsmRegisters regs = asm_registers(op, general, vectors, asm_register, [](const Ty&) { return 1; });
+        for( std::size_t k = 0; k < op.parts.size(); k++ )
+            if( regs.at[k] >= XMM && size_of(op.parts[k].type) < 4 ) throw std::runtime_error("codegen: asm: a vreg holds 4 or 8 bytes, not a " + type_name(op.parts[k].type));
+
+        auto slot = [&](std::size_t n = 8) { return mem(alloca_bytes(n, n)); };
+        std::unordered_map<int, std::string> kept;
+        for( int r : regs.lost ) {
+            if( r >= XMM ? r - XMM < a.saved_xmm : ! std::count(a.pools.saved.begin(), a.pools.saved.end(), r) ) continue;
+            kept[r] = slot(r >= XMM ? 16 : 8);
+            if( r >= XMM ) I("movups", xn(r - XMM), kept[r]);
+            else           I("movq", rn(static_cast<R>(r), 8), kept[r]);
+        }
+
+        // An address that isn't of a slot waits in one, and so does a value whose register gets another operand first
+        std::vector<std::string> address(op.parts.size()), early(op.parts.size());
+        bool indirect = false;
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            if( p.place >= 0 && ! var(op.args[p.place].text).addr ) {
+                indirect = true;
+                load_operand(RAX, op.args[p.place]);
+                I("movq", "%rax", address[k] = slot());
+            }
+            const Entry* e = p.value >= 0 ? entry(op.args[p.value]) : nullptr;
+            if( e && ! e->addr && e->reg >= 0 && e->reg != regs.at[k] && regs.loses(e->reg) ) {
+                load_slot(RAX, *e);
+                I("movq", "%rax", early[k] = slot());
+            }
+        }
+        for( int kind = 0; kind < 3; kind++ )       // the vectors, the others and then rax: a literal goes through it
+            for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+                const int r = regs.at[k], v = op.parts[k].value;
+                if( v < 0 || kind != (r >= XMM ? 0 : r == RAX ? 2 : 1) ) continue;
+                if( r >= XMM && ! early[k].empty() )        I("movq", early[k], xn(r - XMM));
+                else if( r >= XMM && op.args[v].literal )   { load_operand(RAX, op.args[v]); I("movq", "%rax", xn(r - XMM)); }
+                else if( r >= XMM )                         fload(r - XMM, op.args[v], op.parts[k].type);
+                else if(! early[k].empty() )                I("movq", early[k], rn(static_cast<R>(r), 8));
+                else                                        load_operand(static_cast<R>(r), op.args[v]);
+            }
+
+        const std::string text = asm_text(op, [&](std::size_t k, const std::string& form) {
+            const int r = regs.at[k];
+            const std::size_t bits = form.empty() ? 8 * size_of(op.parts[k].type) : form.size() < 4 && form.find_first_not_of("0123456789") == std::string::npos ? std::stoul(form) : 0;
+            if( r >= XMM && (form.empty() || bits == 128) ) return "xmm" + std::to_string(r - XMM);
+            if( r >= XMM && bits == 256 )                   return "ymm" + std::to_string(r - XMM);
+            if( r < XMM && (bits == 8 || bits == 16 || bits == 32 || bits == 64) ) return rn(static_cast<R>(r), bits / 8).substr(1);
+            throw std::runtime_error("codegen: asm: `{" + std::to_string(k) + ":" + form + "}`: a reg is seen as 8, 16, 32 or 64, and a vreg as 128 or 256");
+        });
+        if(! text.empty() ) emit("%s", c(".intel_syntax noprefix\n" + text + ".att_syntax prefix\n"));
+        // what a function that is called there finds
+        if( text.find("call") != std::string::npos || text.find("sp") != std::string::npos ) needs_frame = true;
+
+        int result = -1;
+        std::string waits;
+        Ty type;
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            const int r = regs.at[k];
+            const std::size_t n = size_of(p.type);
+            const bool gives = p.place < 0 && p.value < 0;
+            if( gives ) { result = r; type = p.type; }
+            if( gives ? ! indirect : p.place < 0 ) continue;
+            const std::string to = gives ? waits = slot() : ! address[k].empty() ? early[k] = slot() : mem(var(op.args[p.place].text).off);
+            if( r >= XMM ) I(std::string("mov") + fs(n), xn(r - XMM), to);
+            else           store_reg(static_cast<R>(r), to, n);
+        }
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            if( address[k].empty() ) continue;
+            const std::size_t n = size_of(op.parts[k].type);
+            I("movq", address[k], "%rcx");
+            I("mov" + sfx(n), early[k], rn(RAX, n));
+            I("mov" + sfx(n), rn(RAX, n), "(%rcx)");
+        }
+        if( ! waits.empty() ) {
+            if( result >= XMM ) I(std::string("mov") + fs(size_of(type)), waits, xn(0));
+            else                I("mov" + sfx(size_of(type)), waits, rn(RAX, size_of(type)));
+            result = result >= XMM ? XMM : RAX;
+        }
+        if( kept.count(result) ) {
+            if( result >= XMM ) I("movaps", xn(result - XMM), xn(0));
+            else                movq(static_cast<R>(result), RAX);
+            result = result >= XMM ? XMM : RAX;
+        }
+        for( const auto& [r, at] : kept ) {
+            if( r >= XMM ) I("movups", at, xn(r - XMM));
+            else           I("movq", at, rn(static_cast<R>(r), 8));
+        }
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(type);
+        if( result >= XMM && ! is_float(type) ) { from_xmm(result - XMM, RAX, size_of(type)); result = RAX; }
+        if( result >= XMM ) fput(result - XMM, d);
+        else                put(static_cast<R>(result), d);
         vars[op.dst] = d;
     }
 
@@ -3452,7 +3582,7 @@ public:
 
         loc_read(op.loc);
         Entry d = make_result(unsigned_type(op.loc.bits));
-        store_reg(RAX, mem(d.off), d.slot_bytes);
+        put(RAX, d);
         vars[op.dst] = d;
     }
 
@@ -3499,7 +3629,7 @@ public:
         }
 
         Entry d = make_result(op.type);
-        store_reg(RAX, mem(d.off), d.slot_bytes);
+        put(RAX, d);
         vars[op.dst] = d;
     }
 
@@ -3525,13 +3655,13 @@ public:
             return;
         }
 
-        load_operand(R11, op.value);
+        load_operand(R10, op.value);
 
         if( op.width < 64 ) {
             load_imm(RCX, static_cast<long long>(width_mask(op.width)));
-            I("andq", "%rcx", "%r11");
+            I("andq", "%rcx", "%r10");
         }
-        if( op.lo ) I("shlq", imm(static_cast<long long>(op.lo)), "%r11");
+        if( op.lo ) I("shlq", imm(static_cast<long long>(op.lo)), "%r10");
 
         loc_read(op.loc);
 
@@ -3540,7 +3670,7 @@ public:
 
         load_imm(RCX, static_cast<long long>(keep));
         I("andq", "%rcx", "%rax");
-        I("orq",  "%r11", "%rax");
+        I("orq",  "%r10", "%rax");
 
         loc_write(op.loc);
     }

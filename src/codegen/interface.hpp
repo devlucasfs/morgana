@@ -89,6 +89,9 @@ public:
     virtual void ret_op(ret_op_t op) = 0;
     virtual void syscall_op(syscall_op_t op) = 0;
     virtual void atomic_op(atomic_op_t op) = 0;
+    virtual void asm_op(asm_op_t) {
+        throw std::runtime_error("codegen: `asm` is not supported by this target");
+    }
 
     /* only where the kernel is Linux */
     virtual void thread_op(thread_op_t) {

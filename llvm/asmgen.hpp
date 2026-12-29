@@ -1525,6 +1525,83 @@ public:
         vars[op.dst] = d;
     }
 
+    // LLVM chooses the registers. The ones that come out are first in its list, so they have other numbers there.
+    void asm_op(asm_op_t op) override {
+        const bool x86 = larch.arch == "x86_64", a64 = larch.arch == "aarch64", risc = larch.arch.rfind("riscv", 0) == 0;
+        std::vector<std::size_t> number(op.parts.size()), outs;
+        std::string cons, list, types;
+        auto lty = [&](const AsmPart& p) { return p.reg == "reg" ? llvm_ty(p.type) : abi_ty(p.type); };
+        auto where = [&](const AsmPart& p) -> std::string {
+            if( p.reg == "reg" )  return "r";
+            if( p.reg == "vreg" ) return x86 ? "x" : risc ? "f" : "w";
+            return "{" + reg_constraint(p.reg) + "}";
+        };
+        auto comes_out = [](const AsmPart& p) { return p.place >= 0 || p.value < 0; };
+
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            if(! comes_out(op.parts[k]) ) continue;
+            cons  += (outs.empty() ? "=&" : ",=&") + where(op.parts[k]);
+            types += (outs.empty() ? "" : ", ") + lty(op.parts[k]);
+            number[k] = outs.size();
+            outs.push_back(k);
+        }
+        std::size_t count = outs.size();
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            if( p.value < 0 ) continue;
+            const std::string v = eval_operand(op.args[p.value], p.type);
+            list += (list.empty() ? "" : ", ") + lty(p) + " " + (p.reg == "reg" ? v : from_bits(v, p.type));
+            cons += (cons.empty() ? "" : ",") + (comes_out(p) ? std::to_string(number[k]) : where(p));
+            if(! comes_out(p) ) number[k] = count;
+            count++;
+        }
+        std::vector<std::string> lost{ "memory" };
+        if( x86 ) lost.insert(lost.end(), { "dirflag", "fpsr", "flags" });
+        else if(! risc ) lost.push_back("cc");
+        for( const auto& r : op.clobbers ) if( const auto n = reg_constraint(r); n != "memory" && n != "flags" && n != "cc" ) lost.push_back(n);
+        for( const auto& r : lost ) cons += (cons.empty() ? "~{" : ",~{") + r + "}";
+
+        // a name of an operand gets in with a mark, because a `$` of the text is written twice
+        const std::string text = asm_text(op, [&](std::size_t k, const std::string& form) {
+            const auto& p = op.parts[k];
+            const bool vector = is_float(p.type) ? p.reg != "reg" : p.reg == "vreg" || (x86 && p.reg.rfind("xmm", 0) == 0);
+            const std::string bits = form.empty() ? std::to_string(8 * size_of(p.type)) : form;
+            static const std::unordered_map<std::string, const char*> general{ { "8", "b" }, { "16", "w" }, { "32", "k" }, { "64", "q" } };
+            static const std::unordered_map<std::string, const char*> arm{ { "32", "s" }, { "64", "d" }, { "128", "q" }, { "v", "v" } };
+            std::string how;
+            if( x86 && vector )       how = form.empty() || form == "128" ? "x" : form == "256" ? "t" : "?";
+            else if( x86 )            how = general.count(bits) ? general.at(bits) : "?";
+            else if( a64 && vector )  how = arm.count(bits) ? arm.at(bits) : "?";
+            else if( a64 )            how = bits == "64" ? "x" : bits == "32" || form.empty() ? "w" : "?";
+            else if(! form.empty() )  how = "?";
+            if( how == "?" ) throw std::runtime_error("codegen: asm: `{" + std::to_string(k) + ":" + form + "}` isn't a form of an operand of " + larch.arch);
+            return "\x01{" + std::to_string(number[k]) + (how.empty() ? "" : ":" + how) + "}";
+        });
+        std::string body;
+        for( const char ch : text ) {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            char hex[4];
+            if( u == 1 )                                             body += "$";
+            else if( u == '$' )                                      body += "$$";
+            else if( u < 32 || u > 126 || u == '"' || u == '\\' )     { std::snprintf(hex, sizeof hex, "\\%02X", u); body += hex; }
+            else                                                     body += ch;
+        }
+
+        const std::string ret = outs.empty() ? "void" : outs.size() == 1 ? types : "{ " + types + " }";
+        const std::string all = outs.empty() ? "" : next_tmp();
+        std::vector<std::string> to(op.parts.size());
+        for( std::size_t k : outs ) if( op.parts[k].place >= 0 ) to[k] = eval_operand(op.args[op.parts[k].place], make_ty(morgana_type::mptr));
+        emit_inst((outs.empty() ? "" : all + " = ") + "call " + ret + " asm sideeffect " + (x86 ? "inteldialect " : "") + "\"" + body + "\", \"" + cons + "\"(" + list + ")");
+        for( std::size_t n = 0; n < outs.size(); n++ ) {
+            const auto& p = op.parts[outs[n]];
+            std::string v = all;
+            if( outs.size() > 1 ) { v = next_tmp(); emit_inst(v + " = extractvalue " + ret + " " + all + ", " + std::to_string(n)); }
+            if( p.reg != "reg" ) v = to_bits(v, p.type);
+            if( p.place >= 0 ) emit_inst("store " + llvm_ty(p.type) + " " + v + ", ptr " + to[outs[n]] + ", align 1");
+            else               save(op.dst, p.type, v);
+        }
+    }
+
     // clone and exit, as in x86_64-linux and aarch64-linux
     void thread_op(thread_op_t op) override {
         const bool x86 = larch.arch == "x86_64";

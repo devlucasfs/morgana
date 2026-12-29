@@ -1802,6 +1802,102 @@ public:
         vars[op.dst] = d;
     }
 
+    // x<k>, w<k>, or 32 + k for v<k> (also b, h, s, d and q)
+    static int asm_register(std::string n, bool operand) {
+        for( auto& ch : n ) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if( n == "lr" ) n = "x30";
+        if( n == "fp" ) n = "x29";
+        if( ! operand ) for( const char* o : { "memory", "flags", "cc", "nzcv", "fpsr" } ) if( n == o ) return -1;
+        const std::string number = n.size() > 1 ? n.substr(1) : "";
+        if( ! number.empty() && number.size() < 3 && number.find_first_not_of("0123456789") == std::string::npos ) {
+            const int k = std::stoi(number);
+            if( std::string("vbhsdq").find(n[0]) != std::string::npos && k < 32 ) return 32 + k;
+            if( (n[0] == 'x' || n[0] == 'w') && k <= 30 ) {
+                if( k == 18 || k == 29 )        throw std::runtime_error("codegen: asm: `" + n + "` belongs to the system or to the frame of the function");
+                if( operand && (k == 17 || k == 30) ) throw std::runtime_error("codegen: asm: `" + n + "` can't hold an operand");
+                return k;
+            }
+        }
+        throw std::runtime_error("codegen: asm: there is no register `" + n + "` in aarch64");
+    }
+
+    // As in x86_64: the operands are loaded right before and stored right after, and what a call would keep is saved
+    void asm_op(asm_op_t op) override {
+        std::vector<int> general, vectors;
+        for( int r = 0; r < 16; r++ ) general.push_back(r);
+        for( int r = 19; r < 29; r++ ) general.push_back(r);
+        for( int v = 0; v < 32; v++ ) vectors.push_back(32 + (v < 8 ? v : v < 24 ? v + 8 : v - 16));     // v8..v15 last
+        const AsmRegisters regs = asm_registers(op, general, vectors, asm_register, [](const Ty&) { return 1; });
+        for( std::size_t k = 0; k < op.parts.size(); k++ )
+            if( regs.at[k] >= 32 && size_of(op.parts[k].type) < 4 ) throw std::runtime_error("codegen: asm: a vreg holds 4 or 8 bytes, not a " + type_name(op.parts[k].type));
+
+        auto keep  = [&](int r, long off) { if( r >= 32 ) fst(r - 32, 8, "x29", -off); else st(r, 8, "x29", -off); };
+        auto fetch = [&](int r, long off) { if( r >= 32 ) fld(r - 32, 8, "x29", -off); else ld(r, 8, false, "x29", -off); };
+
+        std::vector<std::pair<int, long>> kept;
+        for( int r : regs.lost ) if( (r >= 19 && r <= 28) || (r >= 40 && r <= 47) ) { kept.push_back({ r, alloca_bytes(8, 8) }); keep(r, kept.back().second); }
+
+        std::vector<long> address(op.parts.size()), waits(op.parts.size());
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            if( p.place >= 0 && ! var(op.args[p.place].text).addr ) {
+                load_operand(TGT, op.args[p.place]);
+                st(TGT, 8, "x29", -(address[k] = alloca_bytes(8, 8)));
+            }
+            if( p.value < 0 || op.args[p.value].literal ) continue;
+            const Entry& e = var(op.args[p.value].text);
+            const int from = e.addr ? -1 : e.reg >= 0 ? e.reg : e.freg >= 0 ? 32 + e.freg : -1;
+            if( from >= 0 && from != regs.at[k] && regs.loses(from) ) {
+                load_operand(TGT, op.args[p.value]);
+                st(TGT, 8, "x29", -(waits[k] = alloca_bytes(8, 8)));
+            }
+        }
+        for( bool vector : { true, false } )        // a literal goes to a vector through x16
+            for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+                const int r = regs.at[k], v = op.parts[k].value;
+                if( v < 0 || vector != (r >= 32) ) continue;
+                if( waits[k] )    fetch(r, waits[k]);
+                else if( vector ) { load_operand(TGT, op.args[v]); I("fmov", fr(r - 32, 8), xr(TGT)); }
+                else              load_operand(r, op.args[v]);
+            }
+
+        emit("%s", c(asm_text(op, [&](std::size_t k, const std::string& form) {
+            const int r = regs.at[k];
+            const std::size_t n = size_of(op.parts[k].type);
+            if( r < 32 && (form.empty() ? n <= 4 : form == "32") ) return wr(r);
+            if( r < 32 && (form.empty() || form == "64") )         return xr(r);
+            if( r >= 32 && form.empty() )                          return fr(r - 32, n);
+            if( r >= 32 && form == "v" )                           return "v" + std::to_string(r - 32);
+            for( std::size_t size : { 4, 8, 16 } ) if( r >= 32 && form == std::to_string(8 * size) ) return fr(r - 32, size);
+            throw std::runtime_error("codegen: asm: `{" + std::to_string(k) + ":" + form + "}`: a reg is seen as 32 or 64, and a vreg as 32, 64, 128 or v");
+        })));
+
+        // all to the frame, and from there to where they go: x16 is only an operand until here
+        long result = 0;
+        Ty type;
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            const bool gives = p.place < 0 && p.value < 0;
+            if( p.place < 0 && ! gives ) continue;
+            keep(regs.at[k], waits[k] = alloca_bytes(8, 8));
+            if( gives ) { result = waits[k]; type = p.type; }
+        }
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            if( op.parts[k].place < 0 ) continue;
+            const std::size_t n = size_of(op.parts[k].type);
+            ld(A, 8, false, "x29", -waits[k]);
+            if( address[k] ) { ld(TGT, 8, false, "x29", -address[k]); st(A, n, "x16", 0); }
+            else             st(A, n, "x29", -var(op.args[op.parts[k].place].text).off);
+        }
+        for( const auto& [r, off] : kept ) fetch(r, off);
+        if( op.dst.empty() ) return;
+
+        Entry d = make_result(type);
+        ld(A, 8, false, "x29", -result);
+        put(A, d);
+        vars[op.dst] = d;
+    }
+
     virtual bool linux_kernel() const { return true; }
 
     // clone and exit go straight to the kernel. What the new thread needs is left in its stack: when it
@@ -2041,8 +2137,8 @@ public:
         }
 
         loc_read(op.loc);
-        Entry d = make_slot(unsigned_type(op.loc.bits));
-        st(A, d.slot_bytes, "x29", -d.off);
+        Entry d = make_result(unsigned_type(op.loc.bits));
+        put(A, d);
         vars[op.dst] = d;
     }
 
@@ -2080,8 +2176,8 @@ public:
         loc_read(op.loc);
         I("ubfx", xr(A), xr(A), imm(static_cast<long long>(op.lo)), imm(static_cast<long long>(op.width)));
 
-        Entry d = make_slot(op.type);
-        st(A, d.slot_bytes, "x29", -d.off);
+        Entry d = make_result(op.type);
+        put(A, d);
         vars[op.dst] = d;
     }
 

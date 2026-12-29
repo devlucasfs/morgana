@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
@@ -328,6 +330,14 @@ struct atomic_op        {
 // Linux only. start: function, argument, top of the stack, flags of clone, address for the id.
 // end: the stack and its size, which is given back; the thread ends there
 struct thread_op        { std::string dst, op; std::vector<Operand> args; };
+// One operand of an `asm`. reg: the name of a register, or `reg` / `vreg` for any one that is free
+struct AsmPart {
+    std::string reg; Ty type;
+    int value = -1;         // what goes in, in `args`
+    int place = -1;         // the address where what comes out is stored, in `args`. The one with none of them is the result
+};
+// Instructions of the machine, as they were written (Intel's syntax in x86_64). `{k}` in the text is operand k
+struct asm_op           { std::string dst, text; std::vector<AsmPart> parts; std::vector<std::string> clobbers; std::vector<Operand> args; };
 struct str_op           { std::string dst, bytes; };
 struct loc_load_op      { std::string dst; Loc loc; };
 struct loc_store_op     { Loc loc; Operand value; };
@@ -340,7 +350,7 @@ struct extract_op       { std::string dst; Ty type; std::string src; std::size_t
 E(prologue) E(epilogue) \
 E(extern_op) E(unfold_op) E(alloc_op) E(ptr_to_op) E(move_op) E(load_op) E(pack_op) \
 E(call_op) E(call_indirect_op) E(deref_op) E(store_op) E(storep_op) E(ret_op) \
-E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(str_op) \
+E(label_op) E(br_op) E(branch_op) E(binary_op) E(cast_op) E(syscall_op) E(atomic_op) E(thread_op) E(asm_op) E(str_op) \
 E(loc_load_op) E(loc_store_op) E(loc_get_op) E(loc_set_op) E(destroyer_op) E(extract_op) E(select_op) E(count_op) E(vsum_op) E(vlanes_op) E(vmap_op) E(vscan_op) E(vdiv_op) E(vhigh_op) E(vtotal_op) E(vshift_op) E(prefetch_op) E(vreverse_op)
 
 #define X(id) , id
@@ -354,6 +364,8 @@ INSTRUCTION_SET(X)
 struct Ins {
     std::vector<Instruction> set;
 };
+
+#include "inline_asm.hpp"
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Symbols: only a TYPE and a category. No positions, no sizes.
@@ -1529,6 +1541,53 @@ inline void parse_atomic(Ctx& c, const std::string& dst) {
     if( gives ) c.sym.push(dst, value_symbol(type));
 }
 
+// [<name> =] asm h<hex of the text> {, <operand>}, where an operand is:
+//   in    <register> <type> <value>
+//   out   <register> <type> <address>            what comes out is stored there
+//   inout <register> <type> <value> <address>
+//   give  <register> <type>                      the result: one, and only with a <name>
+//   clobber <register>                           something else that the text changes (it has no {k})
+inline void parse_asm(Ctx& c, const std::string& dst) {
+    Tk lit = need(c, "the text of the asm");
+    asm_op op;
+    op.dst  = dst;
+    op.text = decode_literal(c, lit);
+    std::optional<Ty> gives;
+    while( c.peek().lex == "," ) {
+        c.next();
+        Tk mode = need(c, "in, out, inout, give or clobber");
+        Tk reg  = need(c, "a register");
+        if( mode.lex == "clobber" ) { op.clobbers.push_back(reg.lex); continue; }
+        const bool in = mode.lex == "in" || mode.lex == "inout", out = mode.lex == "out" || mode.lex == "inout";
+        if(! in && ! out && mode.lex != "give" )
+            fail(c, mode, "Expected in, out, inout, give or clobber, but received '" + mode.lex + "'");
+        Tk type_tk = c.peek();
+        AsmPart p{ reg.lex, need_type(c, "a type") };
+        if( is_void(p.type) || is_tuple(p.type) || is_vec(p.type) || is_wide(p.type) || (is_float(p.type) && *fixed_size(p.type.kind) < 4) )
+            fail(c, type_tk, "An operand of an asm is an integer of up to 64 bits, a ptr, a f32 or a f64, not a " + type_name(p.type));
+        if( in ) {
+            p.value = static_cast<int>(op.args.size());
+            op.args.push_back(read_operand(c, "value"));
+            match_type(c, reg, op.args.back(), p.type);
+        }
+        if( out ) {
+            p.place = static_cast<int>(op.args.size());
+            op.args.push_back(read_operand(c, "address"));
+            if( op.args.back().literal ) fail(c, reg, "The address of an 'out' has to be a name");
+        }
+        if(! in && ! out ) {
+            if( gives || dst.empty() ) fail(c, mode, "An asm has one 'give', the value of `<name> = asm`");
+            gives = p.type;
+        }
+        op.parts.push_back(std::move(p));
+    }
+    if(! gives && ! dst.empty() ) fail(c, lit, "An asm with a result needs a 'give'");
+    try { asm_text(op, [](std::size_t, const std::string&) { return std::string(); }); }
+    catch( const std::runtime_error& e ) { fail(c, lit, e.what()); }
+    c.emit(std::move(op));
+    if( gives ) c.sym.push(dst, value_symbol(*gives));
+}
+
 // <name> = thread start <fn ptr>, <argument>, <top of the stack>, <flags>, <address of the id>
 // thread end <stack>, <size>
 inline void parse_thread(Ctx& c, const std::string& dst) {
@@ -1572,6 +1631,7 @@ inline void parse_assignment(Ctx& c, const Tk& name_tk) {
     if( s == "volatile" )       return assign_volatile(c, name);
     if( s == "syscall" )        return assign_syscall(c, name);
     if( s == "atomic" )         return parse_atomic(c, name);
+    if( s == "asm" )            return parse_asm(c, name);
     if( s == "thread" )         return parse_thread(c, name);
     if( s == "str" )            return assign_str(c, name);
     if( s == "cast" )           return assign_cast(c, name);
@@ -1599,6 +1659,7 @@ inline Ins parser(std::filesystem::path path, const std::vector<Tk>& tks) {
         { "br",            parse_br            },
         { "call_indirect", parse_call_indirect },
         { "atomic",    +[](Ctx& c) { parse_atomic(c, ""); } },
+        { "asm",       +[](Ctx& c) { parse_asm(c, ""); } },
         { "thread",    +[](Ctx& c) { parse_thread(c, ""); } },
         { "brez",      +[](Ctx& c) { parse_branch(c, false); } },
         { "brnz",      +[](Ctx& c) { parse_branch(c, true);  } },

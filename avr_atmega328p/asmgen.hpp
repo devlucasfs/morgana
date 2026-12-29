@@ -744,7 +744,8 @@ private:
     void loc_write(const Loc& l) {
         const std::size_t N = loc_bytes(l);
 
-        if( l.space == Loc::Space::reg && reg_of(l.name) > 18 ) {
+        // the high byte of a register of 16 bits waits for the low one, that writes the two
+        if( l.space != Loc::Space::reg || reg_of(l.name) > 18 ) {
             for( std::size_t k = N; k-- > 0; ) loc_wr(18 + static_cast<int>(k), l, k);   // may overlap r18..
         } else {
             for( std::size_t k = 0; k < N; k++ ) loc_wr(18 + static_cast<int>(k), l, k);
@@ -1216,6 +1217,11 @@ public:
         }
 
         load_operand_bytes(18, n, op.value);
+        if( op.forced && n > 1 ) {                      // it can be a register: see loc_write
+            I("adiw", "r26", num(static_cast<long long>(n)));
+            for( std::size_t k = n; k-- > 0; ) I("st", "-X", rk(18, k));
+            return;
+        }
         for( std::size_t k = 0; k < n; k++ ) I("st", "X+", rk(18, k));
     }
 
@@ -1344,6 +1350,66 @@ public:
         if( op.dst.empty() ) return;
 
         Entry d = make_result(op.type);
+        store_slot_bytes(18, d.slot_bytes, d.off);
+        vars[op.dst] = d;
+    }
+
+    static int asm_register(const std::string& n, bool operand) {
+        if( ! operand && (n == "memory" || n == "flags" || n == "cc" || n == "sreg") ) return -1;
+        const int r = reg_of(n);
+        if( r == 28 || r == 29 ) throw std::runtime_error("codegen: asm: `" + n + "` belongs to the frame of the function");
+        if( operand && r < 2 )   throw std::runtime_error("codegen: asm: `" + n + "` can't hold an operand");
+        return r;
+    }
+
+    // What goes in and what comes out passes through the stack: to read a slot that is far, Z is needed.
+    void asm_op(asm_op_t op) override {
+        auto width = [](const Ty& t) { return static_cast<int>(size_of(t)); };
+        for( const auto& p : op.parts ) if( p.reg == "vreg" ) throw std::runtime_error("codegen: asm: there is no vreg in avr_atmega328p");
+        // the even ones first: `movw` and `adiw` want a pair
+        const AsmRegisters regs = asm_registers(op, { 24, 22, 20, 18, 30, 26, 16, 14, 12, 10, 8, 6, 4, 2, 25, 23, 21, 19 }, {}, [](const std::string& n, bool operand) { return asm_register(n, operand); }, width);
+        for( int r : regs.lost ) if( r > 31 || r == 28 || r == 29 ) throw std::runtime_error("codegen: asm: an operand doesn't fit in the registers from the one that was asked");
+
+        std::vector<std::pair<int, long>> kept;
+        for( int r : regs.lost ) if( r >= 2 && r <= 17 ) { kept.push_back({ r, alloca_bytes(1) }); store_slot_bytes(r, 1, kept.back().second); }
+
+        std::vector<long> address(op.parts.size());
+        for( std::size_t k = 0; k < op.parts.size(); k++ )
+            if( const int at = op.parts[k].place; at >= 0 && ! var(op.args[at].text).addr ) {
+                load_operand_bytes(18, 2, op.args[at]);
+                store_slot_bytes(18, 2, address[k] = alloca_bytes(2));
+            }
+
+        auto push = [&](int r, int n) { for( int k = 0; k < n; k++ ) I("push", rg(r + k)); };
+        auto pop  = [&](int r, int n) { for( int k = n; k-- > 0; )   I("pop", rg(r + k)); };
+        for( const auto& p : op.parts ) if( p.value >= 0 ) { load_operand_bytes(18, size_of(p.type), op.args[p.value]); push(18, width(p.type)); }
+        for( std::size_t k = op.parts.size(); k-- > 0; ) if( op.parts[k].value >= 0 ) pop(regs.at[k], width(op.parts[k].type));
+
+        emit("%s", c(asm_text(op, [&](std::size_t k, const std::string& form) {
+            const int n = form.empty() ? 0 : form.size() == 1 && form[0] >= '0' && form[0] <= '7' ? form[0] - '0' : 8;
+            if( n >= width(op.parts[k].type) )
+                throw std::runtime_error("codegen: asm: `{" + std::to_string(k) + ":" + form + "}`: the byte of an operand, from 0 to " + std::to_string(width(op.parts[k].type) - 1));
+            return rg(regs.at[k] + n);
+        })));
+
+        const AsmPart* gives = nullptr;
+        for( std::size_t k = 0; k < op.parts.size(); k++ )
+            if( op.parts[k].place < 0 && op.parts[k].value < 0 ) { gives = &op.parts[k]; push(regs.at[k], width(gives->type)); }
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) if( op.parts[k].place >= 0 ) push(regs.at[k], width(op.parts[k].type));
+        I("clr", "r1");
+        for( std::size_t k = op.parts.size(); k-- > 0; ) {
+            const int at = op.parts[k].place, n = width(op.parts[k].type);
+            if( at < 0 ) continue;
+            pop(18, n);
+            if(! address[k] ) { store_slot_bytes(18, static_cast<std::size_t>(n), var(op.args[at].text).off); continue; }
+            load_ptr_slot(26, address[k]);
+            for( int b = 0; b < n; b++ ) I("st", "X+", rg(18 + b));
+        }
+        for( const auto& [r, off] : kept ) load_slot_bytes(r, 1, off);
+        if(! gives ) return;
+
+        pop(18, width(gives->type));
+        Entry d = make_result(gives->type);
         store_slot_bytes(18, d.slot_bytes, d.off);
         vars[op.dst] = d;
     }
@@ -1871,8 +1937,19 @@ public:
         const std::size_t N = loc_bytes(op.loc);
 
         loc_read(op.loc);
-        acc_shr_const(N, static_cast<unsigned>(op.lo));
-        acc_mask(N, op.width);
+        if( op.width == 1 ) {                           // the bit goes through T: the same for all of them
+            I("bst", rk(18, op.lo / 8), num(static_cast<long long>(op.lo % 8)));
+            for( std::size_t k = 0; k < N; k++ ) I("clr", rk(18, k));
+            I("bld", "r18", "0");
+        } else if( N == 1 && op.lo >= 4 ) {
+            I("swap", "r18");
+            I("andi", "r18", "15");
+            acc_shr_const(N, static_cast<unsigned>(op.lo) - 4);
+            acc_mask(N, op.width);
+        } else {
+            acc_shr_const(N, static_cast<unsigned>(op.lo));
+            acc_mask(N, op.width);
+        }
 
         Entry d = make_result(op.type);
         store_regs(d, 18, N, false);

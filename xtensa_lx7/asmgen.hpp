@@ -142,7 +142,7 @@ private:
         for( std::size_t k = fn_first; k < last && plain; k++ )
             std::visit([&](const auto& o) {
                 using T = std::decay_t<decltype(o)>;
-                if constexpr( std::is_same_v<T, struct atomic_op> || std::is_same_v<T, struct syscall_op> || std::is_same_v<T, struct thread_op>
+                if constexpr( std::is_same_v<T, struct atomic_op> || std::is_same_v<T, struct syscall_op> || std::is_same_v<T, struct thread_op> || std::is_same_v<T, struct asm_op>
                            || std::is_same_v<T, struct loc_load_op> || std::is_same_v<T, struct loc_store_op>
                            || std::is_same_v<T, struct loc_get_op> || std::is_same_v<T, struct loc_set_op> ) plain = false;
                 if constexpr( requires { o.type; } )    plain &= ! other(o.type);
@@ -1285,6 +1285,7 @@ public:
     }
 
     void deref_op(deref_op_t op) override {
+        if( op.forced ) I("memw");              // it can be a register: what was written before is there already
         const Entry& src = var(op.src);
 
         std::string from = "a2";
@@ -1325,6 +1326,7 @@ public:
     }
 
     void storep_op(storep_op_t op) override {
+        if( op.forced ) I("memw");              // it can be a register: what was written before is there already
         const Entry& p = var(op.ptr);
 
         if( wide(op.type) ) {
@@ -1461,6 +1463,74 @@ public:
 
         Entry d = make_result(op.type);
         store_slot(out, d, d.slot_bytes);
+        vars[op.dst] = d;
+    }
+
+    static int asm_register(const std::string& n, bool operand) {
+        if( ! operand && (n == "memory" || n == "flags" || n == "cc" || n == "sar") ) return -1;
+        const std::string number = n.size() > 1 ? n.substr(1) : "";
+        const int k = n[0] == 'a' && ! number.empty() && number.size() < 3 && number.find_first_not_of("0123456789") == std::string::npos ? std::stoi(number) : 99;
+        if( k > 15 ) throw std::runtime_error("codegen: asm: there is no register `" + n + "` in xtensa_lx7");
+        if( k < 2 || (operand && (k == 11 || k == 15)) ) throw std::runtime_error("codegen: asm: `" + n + "` " + (k < 2 ? "belongs to the frame of the function" : "can't hold an operand"));
+        return k;
+    }
+
+    // Nothing is kept in a2..a14 through it (see pools_of), so nothing has to be saved. a11 reaches the slots that are
+    // far, and a15 all of them: they can be changed, but they aren't for operands.
+    void asm_op(asm_op_t op) override {
+        for( const auto& p : op.parts )
+            if( p.reg == "vreg" || size_of(p.type) > 4 )
+                throw std::runtime_error("codegen: asm: an operand of xtensa_lx7 is a reg of up to 32 bits, not a " + (p.reg == "vreg" ? p.reg : type_name(p.type)));
+        const AsmRegisters regs = asm_registers(op, { 8, 9, 10, 2, 3, 4, 5, 6, 7, 12, 13, 14 }, {}, asm_register, [](const Ty&) { return 1; });
+
+        std::vector<long> address(op.parts.size(), -1), early(op.parts.size(), -1);
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            auto wait = [&](const Operand& o) {
+                const long off = alloca_bytes(4, 4);
+                load_operand(ACC, o);
+                st(ACC, 4, "a15", off);
+                return off;
+            };
+            if( p.place >= 0 && ! var(op.args[p.place].text).addr ) address[k] = wait(op.args[p.place]);
+            if( p.value < 0 || op.args[p.value].literal ) continue;
+            const Entry& e = var(op.args[p.value].text);
+            if( ! e.addr && e.reg >= 0 && e.reg != regs.at[k] && regs.loses(e.reg) ) early[k] = wait(op.args[p.value]);
+        }
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            if( op.parts[k].value < 0 ) continue;
+            if( early[k] >= 0 ) ld(static_cast<R>(regs.at[k]), 4, false, "a15", early[k]);
+            else                load_operand(static_cast<R>(regs.at[k]), op.args[op.parts[k].value]);
+        }
+
+        const std::string text = asm_text(op, [&](std::size_t k, const std::string& form) {
+            if(! form.empty() ) throw std::runtime_error("codegen: asm: `{" + std::to_string(k) + ":" + form + "}`: the registers of xtensa_lx7 have only one size");
+            return "a" + std::to_string(regs.at[k]);
+        });
+        emit("%s", c(text));
+        if( regs.loses(15) || text.find("call") != std::string::npos ) after_call();
+
+        long result = -1;
+        Ty type;
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            const auto& p = op.parts[k];
+            const bool gives = p.place < 0 && p.value < 0;
+            if( p.place < 0 && ! gives ) continue;
+            st(static_cast<R>(regs.at[k]), 4, "a15", early[k] = alloca_bytes(4, 4));
+            if( gives ) { result = early[k]; type = p.type; }
+        }
+        for( std::size_t k = 0; k < op.parts.size(); k++ ) {
+            if( op.parts[k].place < 0 ) continue;
+            const std::size_t n = size_of(op.parts[k].type);
+            ld(ACC, 4, false, "a15", early[k]);
+            if( address[k] >= 0 ) { ld(ADR, 4, false, "a15", address[k]); st(ACC, n, "a4", 0); }
+            else                  st(ACC, n, "a15", var(op.args[op.parts[k].place].text).off);
+        }
+        if( op.dst.empty() ) return;
+
+        ld(ACC, 4, false, "a15", result);
+        Entry d = make_result(type);
+        store_slot(ACC, d, d.slot_bytes);
         vars[op.dst] = d;
     }
 

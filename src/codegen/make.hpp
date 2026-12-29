@@ -120,6 +120,7 @@ void codegen(std::string target, FILE *output, Ins ins) {
         inline_it(syscall_op);
         inline_it(atomic_op);
         inline_it(thread_op);
+        inline_it(asm_op);
 
         inline_it(binary_op);
         inline_it(cast_op);

@@ -67,6 +67,11 @@ inline Ins optimize(Ins ins, const opt_options& opt = {}) {
             continue;
         }
 
+        if( const auto* a = std::get_if<asm_op>(&it) ) {
+            for( const auto& w : asm_words(a->text) ) add_ref(open, w);
+            continue;
+        }
+
         if( const auto* p = std::get_if<ptr_to_op>(&it) ) {
             if( p->function ) add_ref(open, p->target);
             continue;

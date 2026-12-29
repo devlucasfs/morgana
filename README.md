@@ -77,6 +77,17 @@ volatile storep u8 p, v
 
 For registers that the hardware changes and for memory that an interrupt changes. It says nothing about other cores: that is `atomic`. A value bigger than a register of the machine takes more than one access.
 
+### Instructions of the machine
+
+```
+t = asm h7264747363, give rax u64, clobber rdx               # rdtsc: the text is in hex, as in `str`
+asm h<text>, inout reg i64 x p, in reg i64 y, out rbx u32 q  # what comes out is stored in p and q
+```
+
+An operand is `in <register> <type> <value>`, `out <register> <type> <address>`, `inout` with the value and the address, or `give`, the result. The register has a name, or is `reg` or `vreg` for any one that is free. In the text, `{0}` is the first operand, `{0:32}` its register with that size (in `avr_atmega328p`, `{0:1}` is its second byte), and `;` ends a line. x86_64 takes Intel's syntax. `clobber` is for the other registers that the text changes; the flags and the memory are always taken as changed.
+
+An operand has up to 64 bits (32 in `xtensa_lx7`, which has no `vreg`, and neither does `avr_atmega328p`). Nothing is moved, joined or removed across it. The registers of the frame and of the stack can't be used.
+
 ## Morgana Extensors
 
 What is extensors?

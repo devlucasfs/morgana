@@ -76,13 +76,23 @@ struct Options {
     std::size_t vector_maps = 0;    // map_vectors: the backend has `vmap_op`, with this many registers to lose
 };
 
+// The place of the hardware that it reads or writes.
+inline const Loc* location(const Instruction& i) {
+    if( auto* o = std::get_if<loc_load_op>(&i) )  return &o->loc;
+    if( auto* o = std::get_if<loc_store_op>(&i) ) return &o->loc;
+    if( auto* o = std::get_if<loc_get_op>(&i) )   return &o->loc;
+    if( auto* o = std::get_if<loc_set_op>(&i) )   return &o->loc;
+    return nullptr;
+}
+
 // Runs code that isn't seen here, or shares the memory with the ones that do: nothing that was read
 // before is still known after it, and no loop with one inside is changed.
 inline bool opaque(const Instruction& i) {
     if( auto* o = std::get_if<deref_op>(&i) )  return o->forced;
     if( auto* o = std::get_if<storep_op>(&i) ) return o->forced;
+    if( location(i) ) return true;          // a register of the hardware: each access is done, and in its place
     return std::holds_alternative<call_op>(i) || std::holds_alternative<call_indirect_op>(i) || std::holds_alternative<syscall_op>(i)
-        || std::holds_alternative<atomic_op>(i) || std::holds_alternative<thread_op>(i);
+        || std::holds_alternative<atomic_op>(i) || std::holds_alternative<thread_op>(i) || std::holds_alternative<asm_op>(i);
 }
 
 // A function that lives as long as the call it's given to. The two below go through all the kinds of instruction:
@@ -134,7 +144,7 @@ inline void each_name(Instruction& ins, Callback<std::string> def, Callback<std:
             if constexpr( requires { o.src; } )   use(o.src);
             if constexpr( requires { o.value; } ) operand(o.value);
             if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op>
-                       || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> )
+                       || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> || std::is_same_v<T, asm_op> )
                 for( auto& a : o.args ) operand(a);
         }
         if constexpr( requires { o.dst; } ) if(! o.dst.empty() ) def(o.dst);
@@ -148,9 +158,10 @@ inline std::string* label_in(Instruction& ins) {
     return nullptr;
 }
 
+// Names a register of the processor: only the program knows what it has there, so nothing around it is changed.
 inline bool physical(const Instruction& i) {
-    return std::holds_alternative<loc_load_op>(i) || std::holds_alternative<loc_store_op>(i)
-        || std::holds_alternative<loc_get_op>(i)  || std::holds_alternative<loc_set_op>(i);
+    auto* l = location(i);
+    return l && l->space != Loc::Space::mem && l->space != Loc::Space::io;
 }
 
 inline bool scalar(const Ty& t) { return ! by_ref(t) && ! is_vec(t) && ! is_void(t); }
@@ -253,6 +264,7 @@ inline Code inline_calls(Code code, const std::string& entrypoint, bool lanes) {
             numbers &= ! opaque(ins) && ! std::holds_alternative<deref_op>(ins) && ! std::holds_alternative<storep_op>(ins) && ! std::holds_alternative<ptr_to_op>(ins);
             if( auto* c = std::get_if<call_op>(&ins) ) ok &= c->callee != pro.identifier;
             ok &= ! physical(ins) && ! std::holds_alternative<move_op>(ins);    // it can name a function
+            if( auto* a = std::get_if<asm_op>(&ins) ) ok &= ! asm_names_label(a->text);
             cost += ! std::holds_alternative<load_op>(ins) && ! std::holds_alternative<label_op>(ins);
         }
         auto* names = std::get_if<destroyer_op>(&code[f.first + 1]);
@@ -290,6 +302,7 @@ inline Code inline_calls(Code code, const std::string& entrypoint, bool lanes) {
     for( auto& ins : code ) {
         if( auto* c = std::get_if<call_op>(&ins) ) wanted.insert(c->callee);
         if( auto* p = std::get_if<ptr_to_op>(&ins) ) if( p->function ) wanted.insert(p->target);
+        if( auto* a = std::get_if<asm_op>(&ins) ) for( auto& w : asm_words(a->text) ) wanted.insert(std::move(w));
     }
     Code out;
     bool drop = false;
@@ -473,6 +486,10 @@ struct Shape {
         else if( auto* o = std::get_if<vreverse_op>(&ins) ) types.emplace(o->dst, o->type);
         else if( auto* o = std::get_if<call_op>(&ins) )    types.emplace(o->dst, o->ret);
         else if( auto* o = std::get_if<atomic_op>(&ins) )  types.emplace(o->dst, o->type);
+        else if( auto* o = std::get_if<loc_get_op>(&ins) ) types.emplace(o->dst, o->type);
+        else if( auto* o = std::get_if<loc_load_op>(&ins); o && o->loc.space != Loc::Space::vreg ) types.emplace(o->dst, unsigned_type(o->loc.bits));
+        else if( auto* o = std::get_if<asm_op>(&ins); o && ! o->dst.empty() )
+            for( const auto& p : o->parts ) if( p.value < 0 && p.place < 0 ) types.emplace(o->dst, p.type);
     }
 
     explicit Shape(Code& in, bool find_loops = true) {
@@ -544,7 +561,7 @@ inline Code unfold_recursion(Code in, const std::string& entrypoint, const Optio
     std::size_t cost = 0, calls = 0;
     for( std::size_t i = 2; i + 1 < in.size(); i++ ) {
         if( physical(in[i]) || std::holds_alternative<move_op>(in[i]) || std::holds_alternative<atomic_op>(in[i])
-            || std::holds_alternative<thread_op>(in[i]) || std::holds_alternative<syscall_op>(in[i]) ) return in;
+            || std::holds_alternative<thread_op>(in[i]) || std::holds_alternative<syscall_op>(in[i]) || std::holds_alternative<asm_op>(in[i]) ) return in;
         if( auto* a = std::get_if<alloc_op>(&in[i]); a && ! scalar(a->type) ) return in;
         if( auto* c = std::get_if<call_op>(&in[i]) ) {
             if( c->callee != pro.identifier || c->args.size() != pro.params.size() ) return in;
@@ -1364,9 +1381,10 @@ inline void each_operand(Instruction& ins, Callback<Operand> f) {
     std::visit([&](auto& o) {
         using T = std::decay_t<decltype(o)>;
         if constexpr( std::is_same_v<T, binary_op> || std::is_same_v<T, select_op> ) { f(o.a); f(o.b); }
-        else if constexpr( std::is_same_v<T, store_op> || std::is_same_v<T, storep_op> || std::is_same_v<T, ret_op> ) f(o.value);
+        else if constexpr( std::is_same_v<T, store_op> || std::is_same_v<T, storep_op> || std::is_same_v<T, ret_op>
+                        || std::is_same_v<T, loc_store_op> || std::is_same_v<T, loc_set_op> ) f(o.value);
         else if constexpr( std::is_same_v<T, call_op> || std::is_same_v<T, call_indirect_op> || std::is_same_v<T, syscall_op>
-                        || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> )
+                        || std::is_same_v<T, atomic_op> || std::is_same_v<T, thread_op> || std::is_same_v<T, asm_op> )
             for( auto& a : o.args ) f(a);
     }, ins);
 }

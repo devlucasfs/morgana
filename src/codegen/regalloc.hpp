@@ -109,6 +109,9 @@ inline bool is_compare(const std::string& o) {
 
 // ─────────────────────────────────────────────────────────────
 
+// `mem` and `io` are places of the hardware, that the backends reach with their scratch registers
+inline bool names_register(const Loc& l) { return l.space != Loc::Space::mem && l.space != Loc::Space::io; }
+
 class Pass {
     const std::vector<Instruction>& ins;
     std::size_t first, last;                // prologue and epilogue
@@ -246,6 +249,11 @@ public:
                 is_call[i] = true;
                 if(! o->dst.empty() ) result(o->dst, o->type);
             }
+            else if( auto* o = std::get_if<asm_op>(&it) ) {          // the same: it can have any of them
+                for( const auto& a : o->args ) read(i, a);
+                is_call[i] = true;
+                for( const auto& p : o->parts ) if( p.value < 0 && p.place < 0 ) result(o->dst, p.type);
+            }
             else if( auto* o = std::get_if<thread_op>(&it) ) {
                 for( const auto& a : o->args ) read(i, a);
                 is_call[i] = true;
@@ -307,12 +315,12 @@ public:
             else if( auto* o = std::get_if<cast_op>(&it) ) { read(i, o->src); result(o->dst, o->to); }
             else if( auto* o = std::get_if<str_op>(&it) )  result(o->dst, ptr);
             else if( auto* o = std::get_if<loc_load_op>(&it) ) {
-                physical = true;
-                result(o->dst, o->loc.space == Loc::Space::vreg ? make_vec(o->loc.bits) : i64);
+                physical |= names_register(o->loc);
+                result(o->dst, o->loc.space == Loc::Space::vreg ? make_vec(o->loc.bits) : unsigned_type(o->loc.bits));
             }
-            else if( auto* o = std::get_if<loc_get_op>(&it) ) { physical = true; result(o->dst, o->type); }
-            else if( std::holds_alternative<loc_store_op>(it) || std::holds_alternative<loc_set_op>(it) )
-                physical = true;
+            else if( auto* o = std::get_if<loc_get_op>(&it) )   { physical |= names_register(o->loc); result(o->dst, o->type); }
+            else if( auto* o = std::get_if<loc_store_op>(&it) ) { physical |= names_register(o->loc); read(i, o->value); }
+            else if( auto* o = std::get_if<loc_set_op>(&it) )   { physical |= names_register(o->loc); read(i, o->value); }
             if( calls(it) ) is_call[i] = true;
         }
 
