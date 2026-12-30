@@ -65,6 +65,9 @@ public:
     virtual void program(Ins&) {}
     virtual void at(std::size_t) {}
 
+    // after the last instruction: for who only writes when it knows all of the program
+    virtual void finish() {}
+
     /* functions */
     virtual void prologue(prologue_t prologue) = 0;
     virtual void epilogue(epilogue_t epilogue) = 0;

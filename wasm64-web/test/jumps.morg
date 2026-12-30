@@ -1,0 +1,38 @@
+export i64 go(i64, i64) {
+@_ : n, k
+i = alloc i64
+s = alloc i64
+store i 0
+store s 0
+kv = load k
+brnz kv, LMID
+::LTOP::
+sa = load s
+sb = add sa, 3
+store s sb
+::LMID::
+ia = load i
+ib = add ia, 1
+store i ib
+sc = load s
+sd = add sc, ib
+store s sd
+nv = load n
+three = srem ib, 3
+zero = eq three, 0
+brnz zero, LMID2
+br LTEST
+::LMID2::
+se = load s
+sf = mul se, 2
+store s sf
+::LTEST::
+c = slt ib, nv
+brnz c, LTOP
+sg = load s
+ret sg
+}
+i64 _start() {
+r = call go(5, 0)
+ret r
+}

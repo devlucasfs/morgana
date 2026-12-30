@@ -145,4 +145,5 @@ void codegen(std::string target, FILE *output, Ins ins) {
         inline_it(loc_get_op);
         inline_it(loc_set_op);
     }
+    backend->finish();
 }

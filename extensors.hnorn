@@ -8,4 +8,5 @@ E("aarch64-darwin", aarch64_darwin, aarch64_darwin_behaviour, "_start") \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
 E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
 E("xtensa_lx6", xtensa_lx7, xtensa_lx6_behaviour, "app_main")           \
+E("wasm64-web", wasm64_web, wasm64_web_behaviour, "_start")              \
 E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start")

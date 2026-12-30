@@ -213,6 +213,23 @@ carla build -t aarch64-darwin
 
 The system calls are XNU's (BSD numbers, `x16` and `svc #0x80`); an error comes back as `-errno`, as on Linux. Not done yet: Apple passes the variadic arguments of a C function on the stack, so an `extern` such as `printf` doesn't get them (Carla's own functions are not affected).
 
+### The `wasm64-web` extensor
+
+```sh
+carla build -t wasm64-web          # target/wasm64-web/native-bin: index.html, program.wasm, carla.js
+node target/wasm64-web/native-bin/carla.js
+```
+
+It writes the bytes of the WebAssembly module by itself: there is no LLVM, no assembler and no linker, and nothing to install. The memory has addresses of 64 bits (memory64), so `int` and `ptr` have 8 bytes as in the other machines of 64 bits. Browsers have it from Chrome 133 and Firefox 134 on, and Node from 24 on.
+
+- A scalar whose address nobody takes is a local of wasm. The rest is in a stack of 4 MB in the memory.
+- wasm has no jumps to a label: blocks and loops are made from the dominators. If somebody jumps to the middle of a loop, that function becomes a loop with a `br_table`.
+- wasm ends the program when a function is called by a pointer with other types. The other targets don't, so what a pointer has here is a function that takes any of them.
+- An `extern` is an import of `env`. A library (`libs: "shared:name"`) is `libs/name.js`, that gives them with `carla.give({ name(...) { ... } })`. `__wasm_memory_grow`, `__wasm_copy`, `__wasm_sqrt` and others (`builtins`, in `wasm64-web/asmgen.hpp`) are one instruction.
+- `index.html` has all of it in one file. `web/index.html` of the project, with the line `<!-- carla -->`, takes its place.
+
+Integers go up to 64 bits. `syscall`, `asm`, `thread` and the registers of the hardware are an error of compilation, and `atomic` is a plain access, as there is one thread. `wasm64-web/gen.sh` makes `runtime.hpp` from `carla.js` and `page.html`; `wasm64-web/test` has a loop that starts in the middle.
+
 ### The `llvm` extensor
 
 `llvm` emits LLVM IR, which `opt` and `llc` compile for the machine chosen with Carla's `--larch:<arch>-<os>` trick (this machine when there is none): `x86_64-linux`, `aarch64-linux`, `riscv64-linux`, `x86_64-windows` or `aarch64-windows`.
