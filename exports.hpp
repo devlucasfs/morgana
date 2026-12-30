@@ -10,6 +10,7 @@ E("aarch64-android", aarch64_android, aarch64_android_behaviour, "_start") \
 E("aarch64-darwin", aarch64_darwin, aarch64_darwin_behaviour, "_start") \
 E("avr_atmega328p", avr_atmega328p, avr_atmega328p_behaviour, "_start") \
 E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
+E("xtensa_lx6", xtensa_lx7, xtensa_lx6_behaviour, "app_main")           \
 E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start") 
 #include <cmath>
 #include <cstring>
@@ -8794,22 +8795,6 @@ public:
         __samar_push_arg   (samar, (char*) "file", (char*) file.c_str());
         __samar_call_runner(samar, (char*) runner_id.c_str());
     }
-
-    void upload(char *sake, std::filesystem::path path, std::string baudrate, std::string device, std::string mcu="arduino") override {
-        auto path_hex = path / "avr.hex";
-        auto hex = path_hex.string();
-
-        baudrate = (baudrate.empty()) ? "115200" : baudrate;
-        device = (device.empty()) ? "/dev/ttyUSB0" : device;
-
-        SamarState *samar = __samar_load(sake);
-        auto runner = "avr_atmega328p::" + mcu + "::upload";
-
-        __samar_push_arg   (samar, (char*) "device",   (char*) device.c_str());
-        __samar_push_arg   (samar, (char*) "baudrate", (char*) baudrate.c_str());
-        __samar_push_arg   (samar, (char*) "hex",      (char*) hex.c_str());
-        __samar_call_runner(samar, (char*) runner.c_str());
-    }
 };  
 
 #include <algorithm>
@@ -10649,43 +10634,53 @@ inline std::size_t xtensa_lx7::align_of(const Ty& t) {
 } 
 #include "src/codegen/interface.hpp"
 #include "src/externs.hpp"
+#include "src/idf.hpp"
 #include <filesystem>
 
 #include "samar.hpp"
 
-class xtensa_lx7_behaviour : public behaviour_interface_methods {
+/*
+ * The Xtensas of Espressif, with the ESP-IDF. The code is the same in the two cores (the windowed
+ * ABI, and only instructions that both have): what changes is the chip, `-M` in Carla.
+ *   xtensa_lx6   esp32
+ *   xtensa_lx7   esp32s3 (and esp32: this was the only name when there was only one)
+ */
+class xtensa_behaviour : public behaviour_interface_methods {
 public:
-    xtensa_lx7_behaviour() { index_sz = 4; }   // Xtensa: 32-bit int and pointers, as in its asmgen (size_of)
+    explicit xtensa_behaviour(std::string name) : name(std::move(name)) { index_sz = 4; }   // 32-bit int and pointers, as in its asmgen (size_of)
 
     void build(char *sake, std::filesystem::path path, std::string output, std::string extra="esp32") override {
-        auto path_file = path / "asm.s";
-        auto file = path_file.string();
-
         if( extra.empty() ) extra = "esp32";   // no board in target.eva
-        SamarState *samar = __samar_load(sake);
-        auto identifier = ("xtensa_lx7::" + extra + "::" + runner(output));
+        auto idf = path / "carla-idf";
+        idf_project::write(idf, "carla-idf", "main.S");
+        std::filesystem::copy_file(path / "asm.s", idf / "main" / "main.S", std::filesystem::copy_options::overwrite_existing);
 
-        __samar_push_arg   (samar, (char*) "target", (char*) path.string().c_str());
+        auto target     = path.string(), file = (path / "asm.s").string(), project = idf.string();
+        auto identifier = name + "::" + extra + "::" + runner(output);
+
+        SamarState *samar = __samar_load(sake);
+        __samar_push_arg   (samar, (char*) "target", (char*) target.c_str());
         __samar_push_arg   (samar, (char*) "file",   (char*) file.c_str());
+        __samar_push_arg   (samar, (char*) "idf",    (char*) project.c_str());
         __samar_call_runner(samar, (char*) identifier.c_str());
     }
 
-    void upload(char *sake, std::filesystem::path path, std::string baudrate, std::string device, std::string mcu="esp32") override {
-        auto path_idf = path / "carla-idf";
-        auto idf = path_idf.string();
+private:
+    std::string name;
+};
 
-        baudrate = (baudrate.empty()) ? "115200" : baudrate;
-        device = (device.empty()) ? "/dev/ttyUSB0" : device;
+class xtensa_lx7_behaviour : public xtensa_behaviour { public: xtensa_lx7_behaviour() : xtensa_behaviour("xtensa_lx7") {} };  
+// The core of the ESP32: its code is the one of xtensa_lx7 (see xtensa_lx7/behaviour.hpp) 
+#ifndef MORGANA_XTENSA_LX6_BEHAVIOUR
+#define MORGANA_XTENSA_LX6_BEHAVIOUR
 
-        SamarState *samar = __samar_load(sake);
-        auto runner = "xtensa_lx7::" + mcu + "::upload";
+// xtensa_behaviour: xtensa_lx7/behaviour.hpp, which exports.hpp includes before this file
+class xtensa_lx6_behaviour : public xtensa_behaviour {
+public:
+    xtensa_lx6_behaviour() : xtensa_behaviour("xtensa_lx6") {}
+};
 
-        __samar_push_arg   (samar, (char*) "folder",   (char*) idf.c_str());
-        __samar_push_arg   (samar, (char*) "device",   (char*) device.c_str());
-        __samar_push_arg   (samar, (char*) "baudrate", (char*) baudrate.c_str());
-        __samar_call_runner(samar, (char*) runner.c_str());
-    }
-};  
+#endif  
 
 #include <algorithm>
 #include <cctype>
@@ -12620,6 +12615,7 @@ inline std::size_t llvm_ir::align_of(const Ty& t) {
 
 #include "src/codegen/interface.hpp"
 #include "src/externs.hpp"
+#include "src/idf.hpp"
 #include "libs.hpp"
 #include "samar.hpp"
 // larch_t and extra_key: llvm/asmgen.hpp, which exports.hpp includes before this file
@@ -12775,14 +12771,6 @@ private:
         __samar_call_runner(samar, (char*) "llvm::no_os::native_bin");
     }
 
-    static void write_file(const std::filesystem::path& f, const std::string& text) {
-        std::filesystem::create_directories(f.parent_path());
-        std::ifstream in(f);
-        std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if( old == text ) return;          // unchanged: the IDF doesn't rebuild everything
-        std::ofstream(f) << text;
-    }
-
     static std::string hex(std::uint32_t v) {
         char b[16];
         std::snprintf(b, sizeof b, "0x%08X", v);
@@ -12793,7 +12781,7 @@ private:
     // the first values of .data, which the reset (boards/stm32.c) copies to RAM. 1 KiB of RAM is kept
     // for the stack, which starts at the end of RAM; alloc() takes from the end of .bss to there.
     static void write_linker_script(const chip_t& c, const std::filesystem::path& f) {
-        write_file(f,
+        idf_project::write_file(f,
             "/* Made by Morgana (llvm/behaviour.hpp) for " + std::string(c.name) + " */\n"
             "ENTRY(__carla_reset)\n"
             "MEMORY {\n"
@@ -12816,16 +12804,14 @@ private:
 
     // An IDF project whose `main` component is the program (libcarla.a, with app_main).
     static void write_idf_project(const std::filesystem::path& idf) {
-        write_file(idf / "CMakeLists.txt",
-            "cmake_minimum_required(VERSION 3.16)\n"
-            "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\n"
-            "project(carla)\n");
-        write_file(idf / "main" / "CMakeLists.txt",
-            "# The program is libcarla.a (made by Morgana); the IDF needs a source to make a component.\n"
-            "idf_component_register(SRCS \"carla.c\")\n"
-            "target_link_libraries(${COMPONENT_LIB} INTERFACE \"${CMAKE_CURRENT_SOURCE_DIR}/libcarla.a\")\n"
+        idf_project::write(idf, "carla", "carla.c",
+            // each one uses the other (the program calls carla_*.c, and the IDF calls app_main): CMake finds the order
+            "add_library(carla_program STATIC IMPORTED GLOBAL)\n"
+            "set_target_properties(carla_program PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/libcarla.a\"\n"
+            "    INTERFACE_LINK_LIBRARIES ${COMPONENT_LIB})\n"
+            "target_link_libraries(${COMPONENT_LIB} INTERFACE carla_program)\n"
             "target_link_libraries(${COMPONENT_LIB} INTERFACE \"-u app_main\")\n");
-        write_file(idf / "main" / "carla.c", "/* app_main is in libcarla.a */\n");
+        idf_project::write_file(idf / "main" / "carla.c", "/* app_main is in libcarla.a */\n");
     }
 
     // The runtime of the core (__aeabi_dadd and the other float and 64-bit routines that llc calls):

@@ -23,20 +23,4 @@ public:
         __samar_push_arg   (samar, (char*) "file", (char*) file.c_str());
         __samar_call_runner(samar, (char*) runner_id.c_str());
     }
-
-    void upload(char *sake, std::filesystem::path path, std::string baudrate, std::string device, std::string mcu="arduino") override {
-        auto path_hex = path / "avr.hex";
-        auto hex = path_hex.string();
-
-        baudrate = (baudrate.empty()) ? "115200" : baudrate;
-        device = (device.empty()) ? "/dev/ttyUSB0" : device;
-
-        SamarState *samar = __samar_load(sake);
-        auto runner = "avr_atmega328p::" + mcu + "::upload";
-
-        __samar_push_arg   (samar, (char*) "device",   (char*) device.c_str());
-        __samar_push_arg   (samar, (char*) "baudrate", (char*) baudrate.c_str());
-        __samar_push_arg   (samar, (char*) "hex",      (char*) hex.c_str());
-        __samar_call_runner(samar, (char*) runner.c_str());
-    }
 };

@@ -2,6 +2,7 @@
 
 #include "src/codegen/interface.hpp"
 #include "src/externs.hpp"
+#include "src/idf.hpp"
 #include "libs.hpp"
 #include "samar.hpp"
 // larch_t and extra_key: llvm/asmgen.hpp, which exports.hpp includes before this file
@@ -157,14 +158,6 @@ private:
         __samar_call_runner(samar, (char*) "llvm::no_os::native_bin");
     }
 
-    static void write_file(const std::filesystem::path& f, const std::string& text) {
-        std::filesystem::create_directories(f.parent_path());
-        std::ifstream in(f);
-        std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if( old == text ) return;          // unchanged: the IDF doesn't rebuild everything
-        std::ofstream(f) << text;
-    }
-
     static std::string hex(std::uint32_t v) {
         char b[16];
         std::snprintf(b, sizeof b, "0x%08X", v);
@@ -175,7 +168,7 @@ private:
     // the first values of .data, which the reset (boards/stm32.c) copies to RAM. 1 KiB of RAM is kept
     // for the stack, which starts at the end of RAM; alloc() takes from the end of .bss to there.
     static void write_linker_script(const chip_t& c, const std::filesystem::path& f) {
-        write_file(f,
+        idf_project::write_file(f,
             "/* Made by Morgana (llvm/behaviour.hpp) for " + std::string(c.name) + " */\n"
             "ENTRY(__carla_reset)\n"
             "MEMORY {\n"
@@ -198,16 +191,14 @@ private:
 
     // An IDF project whose `main` component is the program (libcarla.a, with app_main).
     static void write_idf_project(const std::filesystem::path& idf) {
-        write_file(idf / "CMakeLists.txt",
-            "cmake_minimum_required(VERSION 3.16)\n"
-            "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\n"
-            "project(carla)\n");
-        write_file(idf / "main" / "CMakeLists.txt",
-            "# The program is libcarla.a (made by Morgana); the IDF needs a source to make a component.\n"
-            "idf_component_register(SRCS \"carla.c\")\n"
-            "target_link_libraries(${COMPONENT_LIB} INTERFACE \"${CMAKE_CURRENT_SOURCE_DIR}/libcarla.a\")\n"
+        idf_project::write(idf, "carla", "carla.c",
+            // each one uses the other (the program calls carla_*.c, and the IDF calls app_main): CMake finds the order
+            "add_library(carla_program STATIC IMPORTED GLOBAL)\n"
+            "set_target_properties(carla_program PROPERTIES IMPORTED_LOCATION \"${CMAKE_CURRENT_SOURCE_DIR}/libcarla.a\"\n"
+            "    INTERFACE_LINK_LIBRARIES ${COMPONENT_LIB})\n"
+            "target_link_libraries(${COMPONENT_LIB} INTERFACE carla_program)\n"
             "target_link_libraries(${COMPONENT_LIB} INTERFACE \"-u app_main\")\n");
-        write_file(idf / "main" / "carla.c", "/* app_main is in libcarla.a */\n");
+        idf_project::write_file(idf / "main" / "carla.c", "/* app_main is in libcarla.a */\n");
     }
 
     // The runtime of the core (__aeabi_dadd and the other float and 64-bit routines that llc calls):

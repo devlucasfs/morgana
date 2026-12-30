@@ -259,10 +259,16 @@ A **chip** is a core and its board (memories, boot, UART), and makes a whole fir
 
 ```sh
 carla build -t llvm --larch:stm32f405
-st-flash write target/llvm-stm32f405/native-bin/firmware.bin 0x08000000
+carla upload        # with any of the tools of `flash::` in the Sake that is installed
 
 . ~/esp/esp-idf/export.sh && carla build -t llvm --larch:esp32c3
-esptool.py --chip esp32c3 write_flash 0x0 target/llvm-esp32c3/native-bin/flash.bin
+carla upload        # or flash.bin by hand, in 0x0
+```
+
+For any other chip, build the `static-archive` of its core, link it with the startup and the linker script of the chip, and give the result to the same command:
+
+```sh
+carla upload -m stm32g431cb --file firmware.elf
 ```
 
 The board support is C in `llvm/boards`, turned into IR by `llvm/boards/gen.sh` (`llvm/boards.hpp`, `board_ir`) and put in the program:
@@ -272,6 +278,6 @@ The board support is C in `llvm/boards`, turned into IR by `llvm/boards/gen.sh` 
 
 The firmware of a Cortex-M chip needs a runtime for floats and 64-bit division (`__aeabi_dadd`, `__aeabi_uldivmod`...): the libgcc of `arm-none-eabi-gcc`, clang's compiler-rt, or the library named by `MORGANA_RTLIB`.
 
-The original ESP32 (Xtensa) has no LLVM in this toolchain: it is the native `xtensa_lx7` extensor, with ESP-IDF (`artifacts: [ "xtensa_lx7" ]`); there, Carla's `write()` and `alloc()` go to the IDF too.
+The original ESP32 (Xtensa) has no LLVM in this toolchain: it is the native `xtensa_lx6` extensor, with ESP-IDF (`artifacts: [ "xtensa_lx6" ]`), and the ESP32-S3 is `xtensa_lx7` with the board `esp32s3`. The code is the same in the two (`src/idf.hpp` writes the project of the IDF). There, Carla's `write()` and `alloc()` go to the IDF too.
 
 - [See documentation here](https://morgana-lang.vercel.app/docs)

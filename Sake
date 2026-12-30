@@ -14,12 +14,9 @@ rule package {
    }
 }
 
-// Missing Espressif tool (esptool, idf.py).
-// Nothing is installed automatically: the build aborts with an
-// explanatory error telling the user to install the toolchain
-// or fix their PATH.
-rule espressif {
-   die "You don't have expressif toolchain intalled. Or is out of your PATHs. Download it or update our paths.\n"
+// Missing tool that writes in a microcontroller.
+rule flasher {
+   die "{@} is not installed, or is out of your PATH. `carla upload --list` says which other tools write in the same chip."
 }
 
 // Missing MinGW-w64 tool (the name of the tool isn't the name of its package).
@@ -68,7 +65,7 @@ rule lld {
 
 // Missing ESP-IDF (idf.py): it builds the firmware of the ESP chips.
 rule esp_idf {
-   die "{@} is not installed, or is out of your PATH. It is part of ESP-IDF, which builds the firmware of {larch}.\n"
+   die "{@} is not installed, or is out of your PATH. It is part of ESP-IDF, which builds the firmware of the ESP chips.\n"
        "Install ESP-IDF (https://docs.espressif.com/projects/esp-idf) and run its export.sh "
        "(e.g. . ~/esp/esp-idf/export.sh) before building."
 }
@@ -111,9 +108,6 @@ avr_atmega328p::arduino {
 
            // Disassembler, used to inspect the generated machine code.
            "avr-objdump" => package
-
-           // Flashing tool: writes the HEX image to the board.
-           "avrdude"     => package
        }
    }
 
@@ -129,54 +123,47 @@ avr_atmega328p::arduino {
            `avr-objcopy -O ihex -R .eeprom {elf} {hex}`
        }
    }
-
-   // Flash: writes the HEX image to the board's flash memory.
-   runner upload {
-       when $os -eq "x86_64-linux" {
-           // -c arduino: Arduino bootloader protocol. -p m328p: target MCU.
-           // -P/-b: serial port and baud rate. -F: skip signature check. -V: skip verification.
-           // {device}, {baudrate} and {hex} come from the runner arguments.
-           `sudo avrdude -F -V -c arduino -p m328p -P {device} -b {baudrate} -U flash:w:{hex}:i`
-       }
-   }
 }
 
 // ─────────────────────────────────────────────────────────────
-// ESP32 (Xtensa LX7)
+// ESP32 (Xtensa LX6) and ESP32-S3 (Xtensa LX7), native
+// {idf} is an ESP-IDF project that Morgana writes (src/idf.hpp) with the program in main/main.S. Its
+// output goes to set-target.log and build.log, and only the end of a failed build to stderr.
+// app_main's stack is of 16 KiB: the 3.5 KiB of the IDF are too little for printf's frames.
 // ─────────────────────────────────────────────────────────────
+
+architecture xtensa_lx6
+
+xtensa_lx6::esp32 {
+   dependencies { "idf.py" => esp_idf }
+
+   runner native_bin {
+       `cd {idf} && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i.bak -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig)`
+       `cd {idf} && (grep -qs 'CONFIG_IDF_TARGET="esp32"' sdkconfig || idf.py set-target esp32 > set-target.log 2>&1 || cat set-target.log >&2)`
+       `cd {idf} && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
+   }
+}
 
 architecture xtensa_lx7
 
-xtensa_lx7::esp32 {
-   dependencies {
-       when $os -eq "x86_64-linux" {
-           // Flashing and serial utilities for Espressif chips.
-           esptool  => espressif
+xtensa_lx7::esp32s3 {
+   dependencies { "idf.py" => esp_idf }
 
-           // ESP-IDF frontend: project configuration, build and flash.
-           // Failing here usually means the ESP-IDF environment isn't activated.
-           "idf.py" => espressif
-       }
-   }
-
-   // Build: wraps the generated assembly in an ESP-IDF project and compiles it.
    runner native_bin {
-       when $os -eq "x86_64-linux" {
-           // 1. Create the `carla-idf` project in {target}, if it doesn't exist yet.
-           // 2. Copy the generated assembly to src/main.S.
-           // 3. Write the CMakeLists.txt files that register it as a component.
-           // 4. Set the target to esp32 (once) and run the ESP-IDF build; their output goes to
-           //    set-target.log and build.log, and only the end of a failed build to stderr.
-           `cd {target} &&([ -d carla-idf ] || idf.py create-project carla-idf) && cd carla-idf && mkdir -p src main && cp {file} src/main.S && echo 'idf_component_register(SRCS ../src/main.S INCLUDE_DIRS .)' > main/CMakeLists.txt && echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt  && echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt && echo 'project(carla-idf)' >> CMakeLists.txt && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig) && (grep -qs 'CONFIG_IDF_TARGET="esp32"' sdkconfig || idf.py set-target esp32 > set-target.log 2>&1 || cat set-target.log >&2) && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
-       }
+       `cd {idf} && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i.bak -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig)`
+       `cd {idf} && (grep -qs 'CONFIG_IDF_TARGET="esp32s3"' sdkconfig || idf.py set-target esp32s3 > set-target.log 2>&1 || cat set-target.log >&2)`
+       `cd {idf} && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
    }
+}
 
-   // Flash: uploads the firmware built by `native_bin`.
-   runner upload {
-       when $os -eq "x86_64-linux" {
-           // Runs from the project directory, using {device} as the serial port.
-           `cd {folder} && idf.py -p {device} flash`
-       }
+// The projects from when `xtensa_lx7` was the only name
+xtensa_lx7::esp32 {
+   dependencies { "idf.py" => esp_idf }
+
+   runner native_bin {
+       `cd {idf} && printf 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n' > sdkconfig.defaults && ([ ! -f sdkconfig ] || sed -i.bak -e 's/^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*/CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384/' -e 's/^CONFIG_MAIN_TASK_STACK_SIZE=.*/CONFIG_MAIN_TASK_STACK_SIZE=16384/' sdkconfig)`
+       `cd {idf} && (grep -qs 'CONFIG_IDF_TARGET="esp32"' sdkconfig || idf.py set-target esp32 > set-target.log 2>&1 || cat set-target.log >&2)`
+       `cd {idf} && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
    }
 }
 
@@ -698,4 +685,82 @@ llvm::esp_idf {
        `cd {idf} && (idf.py build > build.log 2>&1 || tail -n 40 build.log >&2)`
        `cd {idf}/build && esptool.py --chip {idf_target} merge_bin -o {bin} @flash_args > /dev/null`
    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// Who writes the program in the microcontroller: `carla upload`
+// Each tool is a namespace. Carla takes the first one that is installed and knows the chip, or the one
+// of `--tool`. A project can change one with `override flash::avrdude { ... }`, or have its own:
+//
+//     flash::mine {
+//         dependencies { }
+//         runner upload { `my_tool --port {device} {bin} || touch {failed}` }
+//     }
+//
+// and then `carla upload --tool mine`. One with the name of the chip (`flash::rp2040`) is used by itself
+// for that chip, before any other. No chip has to be known by Carla: `-m` takes any name. What a runner receives ("" when there isn't one):
+//   {elf} {hex} {bin}        the program; {address}: where {bin} goes, only in a STM32
+//   {idf}                    the build of the ESP-IDF, with its `flash_args`
+//   {chip} {part} {family}   `stm32f103`, `STM32F103C8` and `stm32f1x`; in a chip of no known family, its name
+//   {device} {baudrate}      the serial port and its speed
+//   {programmer}             the probe: `arduino` in avrdude, `stlink` in the others, or `--programmer`
+//   {failed}                 the file to make when it goes wrong: Samar doesn't look at the status
+// ─────────────────────────────────────────────────────────────
+
+architecture flash
+
+// AVR, by the bootloader of the Arduino or with any programmer (`--programmer usbasp`).
+flash::avrdude {
+   dependencies { avrdude => flasher }
+   runner upload { `avrdude -c {programmer} -p {part} -P {device} -b {baudrate} -D -U flash:w:{hex}:i || touch {failed}` }
+}
+
+// ESP chips, by the bootloader in their ROM. Only the parts of the program are written: what the chip
+// saved (the NVS) stays. The IDF has it as `esptool.py`, and its own package as `esptool`.
+flash::esptool {
+   dependencies { }
+   runner upload {
+       `cd {idf} && $(command -v esptool || command -v esptool.py) --chip {chip} -p {device} -b {baudrate} write_flash @flash_args || touch {failed}`
+   }
+}
+flash::espflash {
+   dependencies { espflash => flasher }
+   runner upload {
+       `cd {idf} && espflash flash --chip {chip} --port {device} --baud {baudrate} --bootloader bootloader/bootloader.bin --partition-table partition_table/partition-table.bin {elf} || touch {failed}`
+   }
+}
+
+// ARM, with any probe: ST-Link, CMSIS-DAP (Raspberry Pi Debug Probe, DAPLink), J-Link...
+flash::probe_rs {
+   dependencies { "probe-rs" => flasher }
+   runner upload { `probe-rs download --chip {part} {elf} && probe-rs reset --chip {part} || touch {failed}` }
+}
+flash::openocd {
+   dependencies { openocd => flasher }
+   runner upload { `openocd -f interface/{programmer}.cfg -f target/{family}.cfg -c "program {elf} verify reset exit" || touch {failed}` }
+}
+flash::pyocd {
+   dependencies { pyocd => flasher }
+   runner upload { `pyocd load --target {part} {elf} || touch {failed}` }
+}
+flash::st_flash {
+   dependencies { "st-flash" => flasher }
+   runner upload { `st-flash --reset write {bin} {address} || touch {failed}` }
+}
+
+// STM32 without a probe: the bootloader that they have from the factory (BOOT0 at 3.3 V, and a reset),
+// by a serial port or, in the ones that have it, by USB.
+flash::stm32flash {
+   dependencies { stm32flash => flasher }
+   runner upload { `stm32flash -b {baudrate} -w {bin} -v -g {address} {device} || touch {failed}` }
+}
+flash::dfu_util {
+   dependencies { "dfu-util" => flasher }
+   runner upload { `dfu-util -a 0 -s {address}:leave -D {bin} || touch {failed}` }
+}
+
+// A board that is seen as a disk: `carla upload --tool copy -d /run/media/me/NODE_F103RB`
+flash::copy {
+   dependencies { }
+   runner upload { `[ -d "{device}" ] && cp {bin} "{device}/" && sync || touch {failed}` }
 }
