@@ -26,6 +26,7 @@
  *
  *   unique_names      every definition gets its own name (the others count on it)
  *   inline_calls      small functions are copied into their callers
+ *   direct_variables  a method gets the address of its value: inside of the caller, it's the variable itself
  *   tail_recursion    `return x + f(...)`, inside f, becomes a loop
  *   unfold_recursion  a function that calls itself has copies of itself inside
  *   unfold_loops      a loop of a few turns, always the same, isn't a loop anymore
@@ -5710,9 +5711,104 @@ void each_function(Ins& ins, F change) {
 
 // The whole program: names, inlining, then every function on its own.
 // `size_of` is a pointer, not a type for each backend: this way the passes above are compiled only once.
+// `x.trailing_zeros()` gives the address of `x` to a function. After its body is here, nobody needs that address: what is
+// read and written through it is `x`, that can be in a register then. Only when the address goes nowhere else.
+inline Code direct_variables(Code in) {
+    std::unordered_map<std::string, std::string> alias;         // another name for the same slot
+    auto root = [&](std::string n) { for( auto a = alias.find(n); a != alias.end(); a = alias.find(n) ) n = a->second; return n; };
+    std::unordered_map<std::string, Ty> types;
+    std::unordered_map<std::string, int> stores;
+    std::unordered_map<std::string, std::string> points;        // a pointer -> the variable; also the parameters that got it
+    std::unordered_set<std::string> allocated;
+    for( auto& ins : in ) {
+        if( auto* o = std::get_if<load_op>(&ins) )      alias[o->dst] = o->src;
+        else if( auto* o = std::get_if<move_op>(&ins) ) alias[o->dst] = o->src;
+        else if( auto* o = std::get_if<alloc_op>(&ins) ) { types.emplace(o->dst, o->type); allocated.insert(o->dst); }
+        else if( auto* o = std::get_if<destroyer_op>(&ins) ) for( auto& a : o->args ) types.emplace(a.name, a.type);
+    }
+    for( auto& ins : in ) {
+        if( auto* o = std::get_if<store_op>(&ins) ) stores[root(o->target)]++;
+        if( auto* o = std::get_if<ptr_to_op>(&ins); o && ! o->function ) {
+            auto type = types.find(root(o->target));
+            if( type != types.end() && scalar(type->second) && ! is_wide(type->second) ) points[o->dst] = root(o->target);
+        }
+    }
+    if( points.empty() ) return in;
+    for( bool more = true; more; ) {
+        more = false;
+        for( auto& ins : in ) {
+            auto* o = std::get_if<store_op>(&ins);
+            if(! o || o->value.literal ) continue;
+            const std::string to = root(o->target);
+            auto p = points.find(root(o->value.text));
+            if( p != points.end() && allocated.count(to) && stores[to] == 1 && ! points.count(to) ) { points[to] = p->second; more = true; }
+        }
+    }
+
+    // a variable with one address that is used in another way keeps all of them
+    std::unordered_set<std::string> kept;
+    auto keep = [&](const std::string& n) { if( auto p = points.find(root(n)); p != points.end() ) kept.insert(p->second); };
+    auto same = [&](const std::string& pointer, const Ty& type) { return type_name(types.at(points.at(root(pointer)))) == type_name(type); };
+    for( auto& ins : in ) {
+        if( std::holds_alternative<load_op>(ins) || std::holds_alternative<move_op>(ins) ) continue;
+        if( auto* o = std::get_if<deref_op>(&ins); o && points.count(root(o->src)) ) {
+            if( o->via_lea || o->forced || ! same(o->src, o->type) ) keep(o->src);
+            continue;
+        }
+        if( auto* o = std::get_if<storep_op>(&ins); o && points.count(root(o->ptr)) ) {
+            if( o->via_lea || o->forced || ! same(o->ptr, o->type) ) keep(o->ptr);
+            if(! o->value.literal ) keep(o->value.text);
+            continue;
+        }
+        if( auto* o = std::get_if<store_op>(&ins); o && points.count(root(o->target)) && ! o->value.literal && points.count(root(o->value.text)) ) continue;
+        each_name(ins, [](std::string&) {}, [&](std::string& n) { keep(n); });
+    }
+
+    Code out;
+    out.reserve(in.size());
+    auto goes = [&](const std::string& n) { auto p = points.find(root(n)); return p != points.end() && ! kept.count(p->second); };
+    for( auto& ins : in ) {
+        if( auto* o = std::get_if<ptr_to_op>(&ins); o && ! o->function && goes(o->dst) ) continue;
+        if( auto* o = std::get_if<alloc_op>(&ins); o && goes(o->dst) ) continue;
+        if( auto* o = std::get_if<load_op>(&ins); o && goes(o->dst) ) continue;
+        if( auto* o = std::get_if<move_op>(&ins); o && goes(o->dst) ) continue;
+        if( auto* o = std::get_if<store_op>(&ins); o && goes(o->target) ) continue;
+        if( auto* o = std::get_if<deref_op>(&ins); o && goes(o->src) ) {        // what it has now, and not another name for it
+            const std::string from = points.at(root(o->src));
+            out.push_back(alloc_op{ o->dst, o->type });
+            out.push_back(store_op{ o->dst, Operand{ from, false } });
+            continue;
+        }
+        if( auto* o = std::get_if<storep_op>(&ins); o && goes(o->ptr) ) {
+            out.push_back(store_op{ points.at(root(o->ptr)), o->value });
+            continue;
+        }
+        out.push_back(std::move(ins));
+    }
+    return out;
+}
+
+// `x | 0`, `x + 0` and `x << 0` are `x`: they come from the constants of a function that was copied here
+inline Code drop_nothings(Code in) {
+    Code out;
+    out.reserve(in.size());
+    for( auto& ins : in ) {
+        auto* b = std::get_if<binary_op>(&ins);
+        const bool nothing = b && b->b.literal && b->b.text == "0" && ! b->a.literal && scalar(b->operand) && ! is_wide(b->operand) && ! is_float(b->operand)
+            && type_name(b->operand) == type_name(b->result)
+            && (b->op == "or" || b->op == "xor" || b->op == "add" || b->op == "sub" || b->op == "shl" || b->op == "shr" || b->op == "sar");
+        if(! nothing ) { out.push_back(std::move(ins)); continue; }
+        const auto copy = *b;
+        out.push_back(alloc_op{ copy.dst, copy.result });
+        out.push_back(store_op{ copy.dst, copy.a });
+    }
+    return out;
+}
+
 inline void optimize_program(Ins& ins, const std::string& entrypoint, std::size_t (*size_of)(const Ty&), const Options& opt) {
     each_function(ins, [](Code c) { unique_names(c); return c; });
     ins.set = inline_calls(std::move(ins.set), entrypoint, opt.lanes);
+    each_function(ins, [](Code c) { return drop_nothings(direct_variables(std::move(c))); });
     each_function(ins, [&](Code c) { return optimize_function(std::move(c), entrypoint, size_of, opt); });
 }
 

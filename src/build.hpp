@@ -22,6 +22,7 @@ void mangled(build) (cstring cfile, cstring ctarget, cstring extensor, cstring s
     auto asm_file  = target_folder / "asm.s";
     auto output    = std::fopen(asm_file.string().c_str(), "w+");   // c_str() is wchar_t* on Windows
     ir_word        = behaviours(extensor)->index_sz;
+    chosen_cpu     = extra ? extra : "";
     auto tks       = lexer(file_path);
     auto ins       = parser(file_path, tks);
 

@@ -110,6 +110,7 @@ inline bool is_64bit_integer(morgana_type k) {
 
 // Bytes of the pointers of the extensor being built (its behaviour's index_sz): set before parsing.
 inline std::size_t ir_word = 8;
+inline std::string chosen_cpu;          // `cpu=native`, or what else comes in the extra argument of the build
 
 // What a pointer is cast to and from: a 64-bit integer (holds any pointer) or one of the pointer's size
 inline bool is_pointer_integer(morgana_type k) {

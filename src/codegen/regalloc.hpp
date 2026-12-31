@@ -66,6 +66,8 @@ struct Features {
     bool a64_addresses   = false;
     // the biggest scalar a register holds (4 on xtensa, whose 64-bit values are pairs)
     std::size_t max_size = 8;
+    // an `asm` with at most this many operands, all of them in any register, only uses scratch ones
+    std::size_t asm_scratch = 0;
 };
 
 // base + index * scale + disp, read by the instruction that uses the memory
@@ -172,7 +174,7 @@ public:
     // loses the registers a call loses
     template<class Size, class Signed>
     Plan run(Size size_of, Signed is_signed) {
-        return run(size_of, is_signed, Features{}, [](const Instruction&) { return false; });
+        return run(size_of, is_signed, Features{ .asm_scratch = 2 }, [](const Instruction&) { return false; });
     }
 
     template<class Size, class Signed, class Calls>
@@ -251,7 +253,9 @@ public:
             }
             else if( auto* o = std::get_if<asm_op>(&it) ) {          // the same: it can have any of them
                 for( const auto& a : o->args ) read(i, a);
-                is_call[i] = true;
+                bool light = o->clobbers.empty() && o->parts.size() <= features.asm_scratch && o->text.find("call") == std::string::npos;
+                for( const auto& p : o->parts ) light &= p.reg == "reg";
+                is_call[i] = ! light;
                 for( const auto& p : o->parts ) if( p.value < 0 && p.place < 0 ) result(o->dst, p.type);
             }
             else if( auto* o = std::get_if<thread_op>(&it) ) {
@@ -787,6 +791,27 @@ private:
         }
     }
 
+    // What waits in rax for the next instruction is made in the register of its result, if that is free:
+    // `(x >> 12) & 63` is one copy and not two
+    void skip_rax(std::size_t n, std::unordered_map<int, std::vector<int>>& taken) {
+        for( std::size_t i = 1; i + 1 < n; i++ ) {
+            const int t = plan.of_ins[i];
+            if( t < 0 || plan.slots[t].reg != 0 || plan.slots[t].flt || is_call[i] || is_call[i + 1] || def[i + 1].size() != 1 ) continue;
+            auto* made = std::get_if<binary_op>(&ins[first + i]);
+            auto* b = std::get_if<binary_op>(&ins[first + i + 1]);
+            if( ! made || ! b || is_compare(made->op) || op_a[i + 1] != t ) continue;
+            if( made->op == "sdiv" || made->op == "udiv" || made->op == "srem" || made->op == "urem" ) continue;      // these end in rax
+            if( b->op != "add" && b->op != "sub" && b->op != "mul" && b->op != "and" && b->op != "or" && b->op != "xor" ) continue;
+            const Slot& to = plan.slots[root(def[i + 1][0])];
+            if( to.flt || to.reg <= 0 ) continue;
+            bool free = true;
+            for( int o : taken[to.reg] ) free &= ! overlap(plan.slots[t].live, plan.slots[o].live);
+            if(! free ) continue;
+            plan.slots[t].reg = to.reg;
+            taken[to.reg].push_back(t);
+        }
+    }
+
     void find_wishes(std::size_t n) {
         wish.resize(plan.slots.size());
         auto wanted = [&](int a, int b) { wish[a].push_back(b); wish[b].push_back(a); };
@@ -881,6 +906,7 @@ private:
             }
         }
 
+        if( features.x86_folds ) skip_rax(n, taken);
         for( int r : pools.saved ) if( saved_used.count(r) ) plan.used_saved.push_back(r);
         for( int r : pools.saved_floats ) if( saved_floats_used.count(r) ) plan.used_saved_floats.push_back(r);
     }
