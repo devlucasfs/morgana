@@ -18,11 +18,11 @@ public:
         auto  shared  = path / "shared.so";
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("x86_64::linux::" + runner(output)).c_str());
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "src/codegen/half/half.hpp"
 #include <cmath>
 #include <cstring>
 // exports.hpp has a pasted copy of this file: `pragma once` alone can't see that it's the same one
@@ -39,7 +40,7 @@
  *     frame, so its body is written to memory first (see finish_frame);
  *   - f32 and f64 live in xmm registers (xmm0..xmm2 are the scratch ones) or in the stack. A f16
  *     is kept as its 16 bits, like an integer, and is only widened to f32 to be used: that takes
- *     the F16C instructions. A float literal is the bits of the number;
+ *     the F16C instructions, or with routines in an older processor. A float literal is the bits of the number;
  *   - System V calling convention: rdi, rsi, rdx, rcx, r8, r9, then the stack. Return in rax.
  *     Floats use xmm0..xmm7 and return in xmm0.
  *     A function that returns a tuple gets a hidden pointer in rdi (sret). A tuple ARGUMENT
@@ -63,7 +64,7 @@
  * Without it only what every x86_64 has is used, and the loops with AVX2 ask for it when they run.
  */
 struct x86_cpu {
-    bool avx2 = false, bmi2 = false;
+    bool avx2 = false, bmi2 = false, f16c = false;
 
     static x86_cpu of(const std::string& extra) {
         x86_cpu cpu;
@@ -72,6 +73,7 @@ struct x86_cpu {
             __builtin_cpu_init();                               // it also asks if the system saves the ymm registers
             cpu.avx2 = __builtin_cpu_supports("avx2");
             cpu.bmi2 = __builtin_cpu_supports("bmi2");
+            cpu.f16c = cpu.avx2 && __builtin_cpu_supports("f16c");
         }
 #endif
         return cpu;
@@ -420,8 +422,19 @@ protected:
     int fvalue(const Operand& o, const Ty& t, int x) {
         if(! o.literal && xmm_of(var(o.text)) >= 0 ) return xmm_of(var(o.text));
         fload(x, o, t);
-        if( size_of(t) == 2 ) I("vcvtph2ps", xn(x), xn(x));
+        if( size_of(t) == 2 ) {
+            if( cpu.f16c ) I("vcvtph2ps", xn(x), xn(x));
+            else           half_call(".LVh2f", x, x);
+        }
         return x;
+    }
+
+    // F16C isn't in every x86_64: a program that has to run in any of them does it by bits (see half.c)
+    void half_call(const char* routine, int from, int to) {
+        from_xmm(from, RAX, 4);
+        I("call", routine);
+        to_xmm(RAX, to, 4);
+        uses_half = true;
     }
 
     // the same, for an instruction that also reads memory
@@ -435,7 +448,7 @@ protected:
 
     // a value made by `fvalue` or by an operation, in xmm<x>
     void fresult(int x, const Entry& d) {
-        if( d.slot_bytes == 2 ) { I("vcvtps2ph", "$0, " + xn(x), xn(0)); x = 0; }
+        if( d.slot_bytes == 2 ) { if( cpu.f16c ) I("vcvtps2ph", "$0, " + xn(x), xn(0)); else half_call(".LVf2h", x, 0); x = 0; }
         fput(x, d);
     }
 
@@ -799,8 +812,17 @@ protected:
 
     virtual void extern_address(const std::string& fn, R r) { I("movq", fn + "@GOTPCREL(%rip)", rn(r, 8)); }
 
+    // ELF: a function without `export` is only of this file. In a library, one with the name of another of the program
+    // (`write`, of the libc) would be changed by it, and who opens the library would see all of them.
+    bool shown = true;
+    virtual bool elf() const { return true; }
+
+    // Without this note the system thinks that the code is run from the stack, and a new glibc doesn't open the library.
+    void finish() override { if( elf() ) emit(".section .note.GNU-stack,\"\",%%progbits\n"); }
+
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
+        if(! shown ) emit(".hidden %s\n", id);
         emit(".text\n"
              ".p2align 4\n"
              ".globl %s\n"
@@ -921,7 +943,51 @@ protected:
              "syscall\n");
     }
 
-    void call_common(const std::string& dst, const Ty& ret, std::vector<Operand> args, const std::vector<Ty>& types,
+    // An integer of 128 bits goes to C in two registers, or in two words of the stack when only one is left, and a bigger one
+    // always in the stack (the System V ABI). Between functions of Morgana it is an address, as a tuple.
+    std::vector<Place> wide_to_c(std::vector<Operand>& args, std::vector<Ty>& types, bool sret, std::size_t& nstack) {
+        const std::vector<R>& regs = abi().args;
+        const std::vector<Operand> values = std::move(args);
+        const std::vector<Ty> of = std::move(types);
+        std::vector<Place> out;
+        std::size_t ints = sret ? 1 : 0, floats = 0;
+        args.clear();
+        types.clear();
+        nstack = 0;
+        auto put = [&](const Operand& o, const Ty& t, Place p) { args.push_back(o); types.push_back(t); out.push_back(p); };
+        auto stacked = [&] { Place p; p.stack = static_cast<long>(nstack++); return p; };
+        const Ty word = make_ty(morgana_type::mu64);
+
+        for( std::size_t k = 0; k < values.size(); k++ ) {
+            if(! is_wide(of[k]) ) {
+                Place p;
+                if( is_float(of[k]) ? floats >= abi().fargs : ints >= regs.size() ) p = stacked();
+                else if( is_float(of[k]) ) p.xmm = static_cast<int>(floats++);
+                else                       p.gpr = regs[ints++];
+                put(values[k], of[k], p);
+                continue;
+            }
+            const std::size_t n = size_of(of[k]) / 8;
+            const bool in_registers = n == 2 && ints + 2 <= regs.size();
+            if( n == 2 && ! in_registers && (nstack & 1) ) put(Operand{ "0", true }, word, stacked());
+            const Entry whole = var(values[k].text);
+            for( std::size_t w = 0; w < n; w++ ) {
+                const std::string name = "#word" + std::to_string(w) + ":" + values[k].text;
+                Entry e = whole;
+                e.type = word;
+                e.off = whole.off - 8 * static_cast<long>(w);
+                e.slot_bytes = 8;
+                vars[name] = e;
+                Place p;
+                if( in_registers ) p.gpr = regs[ints++];
+                else               p = stacked();
+                put(Operand{ name, false }, word, p);
+            }
+        }
+        return out;
+    }
+
+    void call_common(const std::string& dst, const Ty& ret, std::vector<Operand> args, std::vector<Ty> types,
                      bool sret, const std::string* direct, const Entry* target, bool target_lea) {
         for( std::size_t k = 0; k < args.size(); k++ ) {             // these go by pointer
             if(! args[k].literal || ! is_wide(types[k]) ) continue;
@@ -939,7 +1005,11 @@ protected:
         if( has_ret ) d = make_result(ret);
 
         std::size_t nstack = 0;
-        const std::vector<Place> place = places(types, sret, nstack);
+        const bool to_c = direct && ! home && externs.count(resolve(*direct));
+        const bool pair = to_c && is_wide(ret) && size_of(ret) == 16;          // it comes back in rax and rdx
+        if( pair ) sret = false;
+        const std::vector<Place> place = to_c && std::any_of(types.begin(), types.end(), [](const Ty& t) { return is_wide(t); })
+            ? wide_to_c(args, types, sret, nstack) : places(types, sret, nstack);
         const std::size_t pad = ! home && (nstack & 1) ? 8 : 0;
 
         if( home ) out_area = std::max(out_area, align_up(home + 8 * nstack, 16));
@@ -984,7 +1054,12 @@ protected:
 
         if( ! home && nstack + pad ) I("addq", imm(static_cast<long long>(nstack * 8 + pad)), "%rsp");
 
-        if( has_ret && is_float(ret) )        fput(0, d);
+        if( pair ) {
+            const Words to = words_at(frame(), -d.off);
+            I("movq", "%rax", to.at(0));
+            I("movq", "%rdx", to.at(1));
+        }
+        else if( has_ret && is_float(ret) )   fput(0, d);
         else if( has_ret && ! by_ref(ret) ) put(RAX, d);
         if(! dst.empty() && has_ret ) vars[dst] = d;
     }
@@ -1103,6 +1178,7 @@ protected:
     bool uses_avx2 = false, wrote_avx2 = false;             // see `with_avx2`
     bool uses_multiply = false, uses_divide = false;        // the routines that this object needs
     bool wrote_multiply = false, wrote_divide = false;
+    bool uses_half = false, wrote_half = false;             // see `half_call`
 
     const x86_cpu cpu = x86_cpu::of(chosen_cpu);
 
@@ -1142,6 +1218,7 @@ protected:
             into = false;
             wrote_avx2 = true;
         }
+        if( uses_half && ! wrote_half )         { emit(".text\n%s\n", half_routines::x86_64); wrote_half = true; }
         if( uses_divide && ! wrote_divide )     { emit(".text%s\n", x86_wide::divide);   wrote_divide = true; }
     }
 
@@ -1625,6 +1702,7 @@ public:
         // line of the cache (ackermann: 110 to 152 ms, the same code). This way it's always the same.
         for( std::size_t k = fn_first; k < last; k++ )
             if( auto* call = std::get_if<struct call_op>(&prog->set[k]); call && resolve(call->callee) == current ) { emit(".p2align 6\n"); break; }
+        shown = prologue.exported || current == entrypoint;
         open_symbol(current);
         emit(".LFP%d:\n", func);
 

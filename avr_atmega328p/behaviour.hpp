@@ -18,9 +18,9 @@ public:
         SamarState *samar = __samar_load(sake);
         auto runner_id = "avr_atmega328p::" + extra + "::" + runner(output);
 
-        __samar_push_arg   (samar, (char*) "elf",  (char*) elf.c_str());
-        __samar_push_arg   (samar, (char*) "hex",  (char*) hex.c_str());
-        __samar_push_arg   (samar, (char*) "file", (char*) file.c_str());
+        samar_path(samar, "elf", elf);
+        samar_path(samar, "hex", hex);
+        samar_path(samar, "file", file);
         __samar_call_runner(samar, (char*) runner_id.c_str());
     }
 };

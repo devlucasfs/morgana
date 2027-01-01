@@ -908,4 +908,346 @@ __carla_d2h:
 	.size	__carla_d2h, .-__carla_d2h
 )HALF";
 
+inline const char* x86_64 = R"HALF(
+	.p2align 4
+.Lhalf_to_h2f:
+	movl	%edi, %eax
+	pushq	%rdi
+	shrw	$10, %ax
+	pushq	%rcx
+	pushq	%rdx
+	movl	%edi, %edx
+	andl	$31, %eax
+	andw	$1023, %di
+	sall	$16, %edx
+	andl	$-2147483648, %edx
+	cmpw	$31, %ax
+	jne	.Lhalf_2
+	testw	%di, %di
+	je	.Lhalf_2
+	orw	$512, %di
+	movzwl	%di, %ecx
+.Lhalf_3:
+	sall	$13, %ecx
+	orl	%edx, %ecx
+	orl	$2139095040, %ecx
+	movl	%ecx, %edx
+.Lhalf_1:
+	movl	%edx, %eax
+	popq	%rdx
+	popq	%rcx
+	popq	%rdi
+	ret
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_2:
+	movzwl	%di, %ecx
+	cmpw	$31, %ax
+	je	.Lhalf_3
+	testw	%ax, %ax
+	jne	.Lhalf_6
+	testw	%di, %di
+	je	.Lhalf_1
+	movl	%ecx, %eax
+	.p2align 3
+	.p2align 4
+	.p2align 3
+.Lhalf_7:
+	movl	%eax, %edi
+	addl	%eax, %eax
+	testb	$4, %ah
+	je	.Lhalf_7
+	sall	$22, %ecx
+	sall	$14, %edi
+	bsrl	%ecx, %ecx
+	andl	$8380416, %edi
+	leal	81(%rcx), %eax
+	orl	%edx, %edi
+	sall	$23, %eax
+	orl	%edi, %eax
+	movl	%eax, %edx
+	movl	%edx, %eax
+	popq	%rdx
+	popq	%rcx
+	popq	%rdi
+	ret
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_6:
+	addl	$112, %eax
+	sall	$13, %ecx
+	orl	%edx, %ecx
+	sall	$23, %eax
+	orl	%ecx, %eax
+	movl	%eax, %edx
+	movl	%edx, %eax
+	popq	%rdx
+	popq	%rcx
+	popq	%rdi
+	ret
+	.p2align 4
+.Lhalf_to_f2h:
+	subq	$48, %rsp
+	movl	%edi, %eax
+	movq	%rdx, (%rsp)
+	movl	%edi, %edx
+	shrl	$23, %eax
+	shrl	$16, %edx
+	movq	%rbx, 16(%rsp)
+	movzbl	%al, %eax
+	movl	%edi, %ebx
+	andl	$32768, %edx
+	movq	%rcx, 8(%rsp)
+	movl	%edi, %ecx
+	andl	$8388607, %ebx
+	movq	%rdi, 32(%rsp)
+	movl	%edx, %edi
+	cmpl	$255, %eax
+	je	.Lhalf_47
+	testl	%eax, %eax
+	je	.Lhalf_21
+	movq	%rsi, 24(%rsp)
+	leal	-112(%rax), %esi
+	cmpl	$30, %esi
+	jg	.Lhalf_48
+	testl	%esi, %esi
+	jle	.Lhalf_27
+	movl	%ebx, %edi
+	andl	$8191, %ecx
+	orl	$8388608, %edi
+	shrq	$13, %rdi
+	cmpq	$4096, %rcx
+	jbe	.Lhalf_28
+	addl	$1, %edi
+.Lhalf_29:
+	subl	$113, %eax
+	sall	$10, %eax
+	addl	%eax, %edi
+.Lhalf_34:
+	movq	24(%rsp), %rsi
+	orl	%edx, %edi
+.Lhalf_21:
+	movl	%edi, %eax
+	movq	(%rsp), %rdx
+	movq	8(%rsp), %rcx
+	movq	16(%rsp), %rbx
+	movq	32(%rsp), %rdi
+	addq	$48, %rsp
+	ret
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_47:
+	movl	%ebx, %eax
+	shrl	$13, %eax
+	orb	$2, %ah
+	orl	%edx, %eax
+	testl	%ebx, %ebx
+	cmovne	%eax, %edi
+	orw	$31744, %di
+	jmp	.Lhalf_21
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_48:
+	movq	24(%rsp), %rsi
+	orw	$31744, %di
+	jmp	.Lhalf_21
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_28:
+	jne	.Lhalf_29
+	leaq	1(%rdi), %rcx
+	testb	$1, %dil
+	cmovne	%ecx, %edi
+	jmp	.Lhalf_29
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_27:
+	cmpl	$-11, %esi
+	jl	.Lhalf_45
+	movl	$13, %ecx
+	movl	$14, %edi
+	movl	$1, %eax
+	movq	%r8, 40(%rsp)
+	subl	%esi, %ecx
+	subl	%esi, %edi
+	orl	$8388608, %ebx
+	salq	%cl, %rax
+	movl	%edi, %ecx
+	movq	%rbx, %rsi
+	movq	%rax, %r8
+	movq	$-1, %rax
+	shrq	%cl, %rsi
+	salq	%cl, %rax
+	leal	1(%rsi), %edi
+	notq	%rax
+	andq	%rbx, %rax
+	cmpq	%rax, %r8
+	jb	.Lhalf_46
+	je	.Lhalf_33
+	movq	40(%rsp), %r8
+	movl	%esi, %edi
+	jmp	.Lhalf_34
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_46:
+	movq	40(%rsp), %r8
+	jmp	.Lhalf_34
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_45:
+	movq	24(%rsp), %rsi
+	jmp	.Lhalf_21
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_33:
+	leaq	1(%rsi), %rdi
+	testb	$1, %sil
+	movq	40(%rsp), %r8
+	cmove	%esi, %edi
+	jmp	.Lhalf_34
+	.p2align 4
+.Lhalf_to_d2h:
+	movabsq	$4503599627370495, %rax
+	subq	$64, %rsp
+	movq	%rbx, 16(%rsp)
+	movq	%rdi, %rbx
+	movq	%rdx, (%rsp)
+	movq	%rbx, %rdx
+	andq	%rbx, %rax
+	movq	%rdi, 32(%rsp)
+	shrq	$48, %rdx
+	shrq	$52, %rdi
+	andl	$32768, %edx
+	andl	$2047, %edi
+	movq	%rsi, 24(%rsp)
+	movq	%rax, %rsi
+	movl	%edx, %eax
+	cmpl	$2047, %edi
+	je	.Lhalf_70
+	cmpl	$982, %edi
+	jle	.Lhalf_49
+	cmpl	$1063, %edi
+	jg	.Lhalf_69
+	subl	$1008, %edi
+	cmpl	$30, %edi
+	jg	.Lhalf_69
+	movq	%rcx, 8(%rsp)
+	movq	%r8, 40(%rsp)
+	movq	%r9, 48(%rsp)
+	movq	%r10, 56(%rsp)
+	testl	%edi, %edi
+	jle	.Lhalf_71
+	movl	$1073741824, %r10d
+	movl	$2147483647, %r9d
+	movl	$31, %r8d
+.Lhalf_56:
+	testl	$2047, %ebx
+	movq	%rsi, %rax
+	movl	%r8d, %ecx
+	setne	%bl
+	shrq	$11, %rax
+	movzbl	%bl, %ebx
+	orq	%rax, %rbx
+	btsq	$41, %rbx
+	movq	%rbx, %rax
+	andq	%r9, %rbx
+	shrq	%cl, %rax
+	cmpq	%rbx, %r10
+	jb	.Lhalf_58
+	cmpq	%r10, %rbx
+	je	.Lhalf_72
+.Lhalf_60:
+	leal	-1(%rdi), %ebx
+	movq	8(%rsp), %rcx
+	movq	40(%rsp), %r8
+	sall	$10, %ebx
+	movq	48(%rsp), %r9
+	movq	56(%rsp), %r10
+	addl	%eax, %ebx
+	testl	%edi, %edi
+	cmovne	%ebx, %eax
+	orl	%edx, %eax
+.Lhalf_49:
+	movq	(%rsp), %rdx
+	movq	16(%rsp), %rbx
+	movq	24(%rsp), %rsi
+	movq	32(%rsp), %rdi
+	addq	$64, %rsp
+	ret
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_70:
+	movq	%rsi, %rbx
+	shrq	$42, %rbx
+	orb	$2, %bh
+	orl	%ebx, %edx
+	testq	%rsi, %rsi
+	cmovne	%edx, %eax
+	orb	$124, %ah
+	jmp	.Lhalf_49
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_69:
+	movl	%edx, %eax
+	orb	$124, %ah
+	jmp	.Lhalf_49
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_72:
+	testb	$1, %al
+	je	.Lhalf_60
+	.p2align 4
+	.p2align 3
+.Lhalf_58:
+	addq	$1, %rax
+	jmp	.Lhalf_60
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_71:
+	cmpl	$-11, %edi
+	jl	.Lhalf_68
+	movl	$32, %eax
+	subl	%edi, %eax
+	movl	%eax, %ecx
+	movl	%eax, %r8d
+	movq	$-1, %rax
+	salq	%cl, %rax
+	notq	%rax
+	movq	%rax, %r9
+	movl	$31, %eax
+	subl	%edi, %eax
+	xorl	%edi, %edi
+	movl	%eax, %ecx
+	movl	$1, %eax
+	salq	%cl, %rax
+	movq	%rax, %r10
+	jmp	.Lhalf_56
+	.p2align 4,,10
+	.p2align 3
+.Lhalf_68:
+	movq	8(%rsp), %rcx
+	movq	40(%rsp), %r8
+	movq	48(%rsp), %r9
+	movq	56(%rsp), %r10
+	jmp	.Lhalf_49
+.LVh2f:
+	pushq	%rdi
+	movq	%rax, %rdi
+	call	.Lhalf_to_h2f
+	popq	%rdi
+	ret
+.LVf2h:
+	pushq	%rdi
+	movq	%rax, %rdi
+	call	.Lhalf_to_f2h
+	popq	%rdi
+	ret
+.LVd2h:
+	pushq	%rdi
+	movq	%rax, %rdi
+	call	.Lhalf_to_d2h
+	popq	%rdi
+	ret
+)HALF";
+
 }

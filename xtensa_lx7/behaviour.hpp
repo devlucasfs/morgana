@@ -25,9 +25,9 @@ public:
         auto identifier = name + "::" + extra + "::" + runner(output);
 
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "target", (char*) target.c_str());
-        __samar_push_arg   (samar, (char*) "file",   (char*) file.c_str());
-        __samar_push_arg   (samar, (char*) "idf",    (char*) project.c_str());
+        samar_path(samar, "target", target);
+        samar_path(samar, "file", file);
+        samar_path(samar, "idf", project);
         __samar_call_runner(samar, (char*) identifier.c_str());
     }
 

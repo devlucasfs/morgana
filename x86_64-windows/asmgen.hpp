@@ -33,6 +33,8 @@ class x86_64_windows : public x86_64_linux {
     std::string far_code;   // and what almost never runs (see `arrange`)
 
 protected:
+    bool elf() const override { return false; }
+
     const Abi& abi() const override {
         static const Abi win64 = {
             { RCX, RDX, R8, R9 },

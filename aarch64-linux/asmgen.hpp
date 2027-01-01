@@ -533,8 +533,17 @@ protected:
         I("svc", "#0");
     }
 
+    // ELF: a function without `export` is only of this file. In a library, one with the name of another of the program
+    // (`write`, of the libc) would be changed by it, and who opens the library would see all of them.
+    bool shown = true;
+    virtual bool elf() const { return true; }
+
+    // Without this note the system thinks that the code is run from the stack, and a new glibc doesn't open the library.
+    void finish() override { if( elf() ) emit(".section .note.GNU-stack,\"\",%%progbits\n"); }
+
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
+        if(! shown ) emit(".hidden %s\n", id);
         emit(".text\n"
              ".p2align 2\n"
              ".globl %s\n"
@@ -1343,6 +1352,7 @@ public:
         known_calls.clear();
 
         into = false;
+        shown = prologue.exported || current == entrypoint;
         open_symbol(current);
         emit(".LFP%d:\n", func);
         into = true;

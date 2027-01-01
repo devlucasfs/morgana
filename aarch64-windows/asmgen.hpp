@@ -29,6 +29,8 @@ class aarch64_windows : public aarch64_linux {
     std::string rdata;      // strings of the current function
 
 protected:
+    bool elf() const override { return false; }
+
     bool linux_kernel() const override { return false; }
 
     // In the page that Windows shares with every program, the table that IsProcessorFeaturePresent reads:

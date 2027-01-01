@@ -9,6 +9,9 @@ typedef __UINT64_TYPE__ u64;
 u32 __carla_h2f(u16 h) {
     u32 sign = (u32)(h & 0x8000u) << 16;
     u32 exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+#ifdef __x86_64__
+    if( exp == 0x1F && man ) man |= 0x200u;                              // as F16C does: a NaN is a quiet one
+#endif
     if( exp == 0x1F ) return sign | 0x7F800000u | (man << 13);          // inf, NaN
     if( exp == 0 ) {
         if( man == 0 ) return sign;                                      // zero

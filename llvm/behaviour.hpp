@@ -74,8 +74,8 @@ public:
 
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", _asm);       push("obj", obj);         push("bin", bin);
-        push("archive", archive); push("shared", shared);  push("libs", link_flags);
+        push("asm", shell_path(_asm));       push("obj", shell_path(obj));         push("bin", shell_path(bin));
+        push("archive", shell_path(archive)); push("shared", shell_path(shared));  push("libs", link_flags);
         push("triple", larch.triple()); push("larch", spec); push("larch_arch", larch.arch);
         push("cross", cross ? "yes" : "no");
         push("llc_flags", llc_flags);
@@ -108,7 +108,7 @@ private:
         auto p = [&](const char* f) { return (path / f).string(); };
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", p("asm.s")); push("obj", p("m.o")); push("archive", p("archive.a"));
+        push("asm", shell_path(p("asm.s"))); push("obj", shell_path(p("m.o"))); push("archive", shell_path(p("archive.a")));
         push("larch", c.name);   push("triple", c.triple); push("board", "no");
         push("llc_flags", "-mtriple=" + c.triple + " " + c.llc);
         push("rtlib", "");
@@ -136,7 +136,7 @@ private:
 
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", p("asm.s")); push("obj", p("m.o"));
+        push("asm", shell_path(p("asm.s"))); push("obj", shell_path(p("m.o")));
         push("larch", c.name);   push("triple", core.triple); push("board", "yes");
         push("llc_flags", "-mtriple=" + core.triple + " " + core.llc);
         push("rtlib", rtlib.empty() ? "" : sh_quote(rtlib));
@@ -144,16 +144,16 @@ private:
         if( c.idf ) {
             auto idf = path / "carla-idf";
             write_idf_project(idf);
-            push("idf", idf.string()); push("idf_target", c.idf);
-            push("lib", (idf / "main" / "libcarla.a").string());
-            push("bin", p("flash.bin"));
+            push("idf", shell_path(idf.string())); push("idf_target", c.idf);
+            push("lib", shell_path((idf / "main" / "libcarla.a").string()));
+            push("bin", shell_path(p("flash.bin")));
             __samar_call_runner(samar, (char*) "llvm::esp_idf::native_bin");
             return;
         }
 
         write_linker_script(c, path / "board.ld");
-        push("ld_script", p("board.ld"));
-        push("elf", p("firmware.elf")); push("bin", p("firmware.bin")); push("hex", p("firmware.hex"));
+        push("ld_script", shell_path(p("board.ld")));
+        push("elf", shell_path(p("firmware.elf"))); push("bin", shell_path(p("firmware.bin"))); push("hex", shell_path(p("firmware.hex")));
         push("cpu_flags", core.gcc);
         __samar_call_runner(samar, (char*) "llvm::no_os::native_bin");
     }

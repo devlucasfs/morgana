@@ -737,7 +737,7 @@ flash::probe_rs {
 }
 flash::openocd {
    dependencies { openocd => flasher }
-   runner upload { `openocd -f interface/{programmer}.cfg -f target/{family}.cfg -c "program {elf} verify reset exit" || touch {failed}` }
+   runner upload { `openocd -f interface/{programmer}.cfg -f target/{family}.cfg -c "program \""{elf}"\" verify reset exit" || touch {failed}` }
 }
 flash::pyocd {
    dependencies { pyocd => flasher }

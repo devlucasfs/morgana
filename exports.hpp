@@ -13,6 +13,7 @@ E("xtensa_lx7", xtensa_lx7, xtensa_lx7_behaviour, "app_main")           \
 E("xtensa_lx6", xtensa_lx7, xtensa_lx6_behaviour, "app_main")           \
 E("wasm64-web", wasm64_web, wasm64_web_behaviour, "_start")              \
 E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start") 
+#include "src/codegen/half/half.hpp"
 #include <cmath>
 #include <cstring>
 // exports.hpp has a pasted copy of this file: `pragma once` alone can't see that it's the same one
@@ -53,7 +54,7 @@ E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start")
  *     frame, so its body is written to memory first (see finish_frame);
  *   - f32 and f64 live in xmm registers (xmm0..xmm2 are the scratch ones) or in the stack. A f16
  *     is kept as its 16 bits, like an integer, and is only widened to f32 to be used: that takes
- *     the F16C instructions. A float literal is the bits of the number;
+ *     the F16C instructions, or with routines in an older processor. A float literal is the bits of the number;
  *   - System V calling convention: rdi, rsi, rdx, rcx, r8, r9, then the stack. Return in rax.
  *     Floats use xmm0..xmm7 and return in xmm0.
  *     A function that returns a tuple gets a hidden pointer in rdi (sret). A tuple ARGUMENT
@@ -77,7 +78,7 @@ E("llvm", llvm_ir, llvm_ir_behaviour, "__carla_start")
  * Without it only what every x86_64 has is used, and the loops with AVX2 ask for it when they run.
  */
 struct x86_cpu {
-    bool avx2 = false, bmi2 = false;
+    bool avx2 = false, bmi2 = false, f16c = false;
 
     static x86_cpu of(const std::string& extra) {
         x86_cpu cpu;
@@ -86,6 +87,7 @@ struct x86_cpu {
             __builtin_cpu_init();                               // it also asks if the system saves the ymm registers
             cpu.avx2 = __builtin_cpu_supports("avx2");
             cpu.bmi2 = __builtin_cpu_supports("bmi2");
+            cpu.f16c = cpu.avx2 && __builtin_cpu_supports("f16c");
         }
 #endif
         return cpu;
@@ -434,8 +436,19 @@ protected:
     int fvalue(const Operand& o, const Ty& t, int x) {
         if(! o.literal && xmm_of(var(o.text)) >= 0 ) return xmm_of(var(o.text));
         fload(x, o, t);
-        if( size_of(t) == 2 ) I("vcvtph2ps", xn(x), xn(x));
+        if( size_of(t) == 2 ) {
+            if( cpu.f16c ) I("vcvtph2ps", xn(x), xn(x));
+            else           half_call(".LVh2f", x, x);
+        }
         return x;
+    }
+
+    // F16C isn't in every x86_64: a program that has to run in any of them does it by bits (see half.c)
+    void half_call(const char* routine, int from, int to) {
+        from_xmm(from, RAX, 4);
+        I("call", routine);
+        to_xmm(RAX, to, 4);
+        uses_half = true;
     }
 
     // the same, for an instruction that also reads memory
@@ -449,7 +462,7 @@ protected:
 
     // a value made by `fvalue` or by an operation, in xmm<x>
     void fresult(int x, const Entry& d) {
-        if( d.slot_bytes == 2 ) { I("vcvtps2ph", "$0, " + xn(x), xn(0)); x = 0; }
+        if( d.slot_bytes == 2 ) { if( cpu.f16c ) I("vcvtps2ph", "$0, " + xn(x), xn(0)); else half_call(".LVf2h", x, 0); x = 0; }
         fput(x, d);
     }
 
@@ -813,8 +826,17 @@ protected:
 
     virtual void extern_address(const std::string& fn, R r) { I("movq", fn + "@GOTPCREL(%rip)", rn(r, 8)); }
 
+    // ELF: a function without `export` is only of this file. In a library, one with the name of another of the program
+    // (`write`, of the libc) would be changed by it, and who opens the library would see all of them.
+    bool shown = true;
+    virtual bool elf() const { return true; }
+
+    // Without this note the system thinks that the code is run from the stack, and a new glibc doesn't open the library.
+    void finish() override { if( elf() ) emit(".section .note.GNU-stack,\"\",%%progbits\n"); }
+
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
+        if(! shown ) emit(".hidden %s\n", id);
         emit(".text\n"
              ".p2align 4\n"
              ".globl %s\n"
@@ -935,7 +957,51 @@ protected:
              "syscall\n");
     }
 
-    void call_common(const std::string& dst, const Ty& ret, std::vector<Operand> args, const std::vector<Ty>& types,
+    // An integer of 128 bits goes to C in two registers, or in two words of the stack when only one is left, and a bigger one
+    // always in the stack (the System V ABI). Between functions of Morgana it is an address, as a tuple.
+    std::vector<Place> wide_to_c(std::vector<Operand>& args, std::vector<Ty>& types, bool sret, std::size_t& nstack) {
+        const std::vector<R>& regs = abi().args;
+        const std::vector<Operand> values = std::move(args);
+        const std::vector<Ty> of = std::move(types);
+        std::vector<Place> out;
+        std::size_t ints = sret ? 1 : 0, floats = 0;
+        args.clear();
+        types.clear();
+        nstack = 0;
+        auto put = [&](const Operand& o, const Ty& t, Place p) { args.push_back(o); types.push_back(t); out.push_back(p); };
+        auto stacked = [&] { Place p; p.stack = static_cast<long>(nstack++); return p; };
+        const Ty word = make_ty(morgana_type::mu64);
+
+        for( std::size_t k = 0; k < values.size(); k++ ) {
+            if(! is_wide(of[k]) ) {
+                Place p;
+                if( is_float(of[k]) ? floats >= abi().fargs : ints >= regs.size() ) p = stacked();
+                else if( is_float(of[k]) ) p.xmm = static_cast<int>(floats++);
+                else                       p.gpr = regs[ints++];
+                put(values[k], of[k], p);
+                continue;
+            }
+            const std::size_t n = size_of(of[k]) / 8;
+            const bool in_registers = n == 2 && ints + 2 <= regs.size();
+            if( n == 2 && ! in_registers && (nstack & 1) ) put(Operand{ "0", true }, word, stacked());
+            const Entry whole = var(values[k].text);
+            for( std::size_t w = 0; w < n; w++ ) {
+                const std::string name = "#word" + std::to_string(w) + ":" + values[k].text;
+                Entry e = whole;
+                e.type = word;
+                e.off = whole.off - 8 * static_cast<long>(w);
+                e.slot_bytes = 8;
+                vars[name] = e;
+                Place p;
+                if( in_registers ) p.gpr = regs[ints++];
+                else               p = stacked();
+                put(Operand{ name, false }, word, p);
+            }
+        }
+        return out;
+    }
+
+    void call_common(const std::string& dst, const Ty& ret, std::vector<Operand> args, std::vector<Ty> types,
                      bool sret, const std::string* direct, const Entry* target, bool target_lea) {
         for( std::size_t k = 0; k < args.size(); k++ ) {             // these go by pointer
             if(! args[k].literal || ! is_wide(types[k]) ) continue;
@@ -953,7 +1019,11 @@ protected:
         if( has_ret ) d = make_result(ret);
 
         std::size_t nstack = 0;
-        const std::vector<Place> place = places(types, sret, nstack);
+        const bool to_c = direct && ! home && externs.count(resolve(*direct));
+        const bool pair = to_c && is_wide(ret) && size_of(ret) == 16;          // it comes back in rax and rdx
+        if( pair ) sret = false;
+        const std::vector<Place> place = to_c && std::any_of(types.begin(), types.end(), [](const Ty& t) { return is_wide(t); })
+            ? wide_to_c(args, types, sret, nstack) : places(types, sret, nstack);
         const std::size_t pad = ! home && (nstack & 1) ? 8 : 0;
 
         if( home ) out_area = std::max(out_area, align_up(home + 8 * nstack, 16));
@@ -998,7 +1068,12 @@ protected:
 
         if( ! home && nstack + pad ) I("addq", imm(static_cast<long long>(nstack * 8 + pad)), "%rsp");
 
-        if( has_ret && is_float(ret) )        fput(0, d);
+        if( pair ) {
+            const Words to = words_at(frame(), -d.off);
+            I("movq", "%rax", to.at(0));
+            I("movq", "%rdx", to.at(1));
+        }
+        else if( has_ret && is_float(ret) )   fput(0, d);
         else if( has_ret && ! by_ref(ret) ) put(RAX, d);
         if(! dst.empty() && has_ret ) vars[dst] = d;
     }
@@ -1117,6 +1192,7 @@ protected:
     bool uses_avx2 = false, wrote_avx2 = false;             // see `with_avx2`
     bool uses_multiply = false, uses_divide = false;        // the routines that this object needs
     bool wrote_multiply = false, wrote_divide = false;
+    bool uses_half = false, wrote_half = false;             // see `half_call`
 
     const x86_cpu cpu = x86_cpu::of(chosen_cpu);
 
@@ -1156,6 +1232,7 @@ protected:
             into = false;
             wrote_avx2 = true;
         }
+        if( uses_half && ! wrote_half )         { emit(".text\n%s\n", half_routines::x86_64); wrote_half = true; }
         if( uses_divide && ! wrote_divide )     { emit(".text%s\n", x86_wide::divide);   wrote_divide = true; }
     }
 
@@ -1639,6 +1716,7 @@ public:
         // line of the cache (ackermann: 110 to 152 ms, the same code). This way it's always the same.
         for( std::size_t k = fn_first; k < last; k++ )
             if( auto* call = std::get_if<struct call_op>(&prog->set[k]); call && resolve(call->callee) == current ) { emit(".p2align 6\n"); break; }
+        shown = prologue.exported || current == entrypoint;
         open_symbol(current);
         emit(".LFP%d:\n", func);
 
@@ -3956,11 +4034,11 @@ public:
         auto  shared  = path / "shared.so";
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("x86_64::linux::" + runner(output)).c_str());
     }
@@ -4042,6 +4120,8 @@ class x86_64_windows : public x86_64_linux {
     std::string far_code;   // and what almost never runs (see `arrange`)
 
 protected:
+    bool elf() const override { return false; }
+
     const Abi& abi() const override {
         static const Abi win64 = {
             { RCX, RDX, R8, R9 },
@@ -4164,11 +4244,11 @@ public:
         auto  shared  = (path / "shared.dll").string();
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("x86_64::windows::" + runner(output)).c_str());
     }
@@ -4754,8 +4834,17 @@ protected:
         I("svc", "#0");
     }
 
+    // ELF: a function without `export` is only of this file. In a library, one with the name of another of the program
+    // (`write`, of the libc) would be changed by it, and who opens the library would see all of them.
+    bool shown = true;
+    virtual bool elf() const { return true; }
+
+    // Without this note the system thinks that the code is run from the stack, and a new glibc doesn't open the library.
+    void finish() override { if( elf() ) emit(".section .note.GNU-stack,\"\",%%progbits\n"); }
+
     virtual void open_symbol(const std::string& name) {
         const char* id = c(name);
+        if(! shown ) emit(".hidden %s\n", id);
         emit(".text\n"
              ".p2align 2\n"
              ".globl %s\n"
@@ -5564,6 +5653,7 @@ public:
         known_calls.clear();
 
         into = false;
+        shown = prologue.exported || current == entrypoint;
         open_symbol(current);
         emit(".LFP%d:\n", func);
         into = true;
@@ -6468,11 +6558,11 @@ public:
         auto  shared  = path / "shared.so";
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("aarch64::linux::" + runner(output)).c_str());
     }
@@ -6550,6 +6640,8 @@ class aarch64_windows : public aarch64_linux {
     std::string rdata;      // strings of the current function
 
 protected:
+    bool elf() const override { return false; }
+
     bool linux_kernel() const override { return false; }
 
     // In the page that Windows shares with every program, the table that IsProcessorFeaturePresent reads:
@@ -6649,11 +6741,11 @@ public:
         auto  shared  = (path / "shared.dll").string();
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("aarch64::windows::" + runner(output)).c_str());
     }
@@ -6741,11 +6833,11 @@ public:
         auto  shared  = path / "shared.so";
         std::string link_flags = linker_flags(output);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_call_runner(samar, (char*) ("aarch64::android::" + runner(output)).c_str());
     }
@@ -6825,6 +6917,8 @@ class aarch64_darwin : public aarch64_linux {
     std::string cdata;      // strings of the current function
 
 protected:
+    bool elf() const override { return false; }
+
     bool linux_kernel() const override { return false; }
     Lse lse() const override { return Lse::always; }            // since the M1
 
@@ -6908,11 +7002,11 @@ public:
         std::string link_flags = linker_flags(output);
         std::string sys = cross_system(path);
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "asm",     (char*) _asm.c_str());
-        __samar_push_arg   (samar, (char*) "obj",     (char*) obj.c_str());
-        __samar_push_arg   (samar, (char*) "bin",     (char*) bin.c_str());
-        __samar_push_arg   (samar, (char*) "archive", (char*) archive.c_str());
-        __samar_push_arg   (samar, (char*) "shared",  (char*) shared.c_str());
+        samar_path(samar, "asm", _asm);
+        samar_path(samar, "obj", obj);
+        samar_path(samar, "bin", bin);
+        samar_path(samar, "archive", archive);
+        samar_path(samar, "shared", shared);
         __samar_push_arg   (samar, (char*) "libs",    (char*) link_flags.c_str());
         __samar_push_arg   (samar, (char*) "sys",     (char*) sys.c_str());
         __samar_call_runner(samar, (char*) ("aarch64::darwin::" + runner(output)).c_str());
@@ -9019,9 +9113,9 @@ public:
         SamarState *samar = __samar_load(sake);
         auto runner_id = "avr_atmega328p::" + extra + "::" + runner(output);
 
-        __samar_push_arg   (samar, (char*) "elf",  (char*) elf.c_str());
-        __samar_push_arg   (samar, (char*) "hex",  (char*) hex.c_str());
-        __samar_push_arg   (samar, (char*) "file", (char*) file.c_str());
+        samar_path(samar, "elf", elf);
+        samar_path(samar, "hex", hex);
+        samar_path(samar, "file", file);
         __samar_call_runner(samar, (char*) runner_id.c_str());
     }
 };  
@@ -10888,9 +10982,9 @@ public:
         auto identifier = name + "::" + extra + "::" + runner(output);
 
         SamarState *samar = __samar_load(sake);
-        __samar_push_arg   (samar, (char*) "target", (char*) target.c_str());
-        __samar_push_arg   (samar, (char*) "file",   (char*) file.c_str());
-        __samar_push_arg   (samar, (char*) "idf",    (char*) project.c_str());
+        samar_path(samar, "target", target);
+        samar_path(samar, "file", file);
+        samar_path(samar, "idf", project);
         __samar_call_runner(samar, (char*) identifier.c_str());
     }
 
@@ -14154,8 +14248,8 @@ public:
 
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", _asm);       push("obj", obj);         push("bin", bin);
-        push("archive", archive); push("shared", shared);  push("libs", link_flags);
+        push("asm", shell_path(_asm));       push("obj", shell_path(obj));         push("bin", shell_path(bin));
+        push("archive", shell_path(archive)); push("shared", shell_path(shared));  push("libs", link_flags);
         push("triple", larch.triple()); push("larch", spec); push("larch_arch", larch.arch);
         push("cross", cross ? "yes" : "no");
         push("llc_flags", llc_flags);
@@ -14188,7 +14282,7 @@ private:
         auto p = [&](const char* f) { return (path / f).string(); };
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", p("asm.s")); push("obj", p("m.o")); push("archive", p("archive.a"));
+        push("asm", shell_path(p("asm.s"))); push("obj", shell_path(p("m.o"))); push("archive", shell_path(p("archive.a")));
         push("larch", c.name);   push("triple", c.triple); push("board", "no");
         push("llc_flags", "-mtriple=" + c.triple + " " + c.llc);
         push("rtlib", "");
@@ -14216,7 +14310,7 @@ private:
 
         SamarState *samar = __samar_load(sake);
         auto push = [&](const char* k, const std::string& v) { __samar_push_arg(samar, (char*) k, (char*) v.c_str()); };
-        push("asm", p("asm.s")); push("obj", p("m.o"));
+        push("asm", shell_path(p("asm.s"))); push("obj", shell_path(p("m.o")));
         push("larch", c.name);   push("triple", core.triple); push("board", "yes");
         push("llc_flags", "-mtriple=" + core.triple + " " + core.llc);
         push("rtlib", rtlib.empty() ? "" : sh_quote(rtlib));
@@ -14224,16 +14318,16 @@ private:
         if( c.idf ) {
             auto idf = path / "carla-idf";
             write_idf_project(idf);
-            push("idf", idf.string()); push("idf_target", c.idf);
-            push("lib", (idf / "main" / "libcarla.a").string());
-            push("bin", p("flash.bin"));
+            push("idf", shell_path(idf.string())); push("idf_target", c.idf);
+            push("lib", shell_path((idf / "main" / "libcarla.a").string()));
+            push("bin", shell_path(p("flash.bin")));
             __samar_call_runner(samar, (char*) "llvm::esp_idf::native_bin");
             return;
         }
 
         write_linker_script(c, path / "board.ld");
-        push("ld_script", p("board.ld"));
-        push("elf", p("firmware.elf")); push("bin", p("firmware.bin")); push("hex", p("firmware.hex"));
+        push("ld_script", shell_path(p("board.ld")));
+        push("elf", shell_path(p("firmware.elf"))); push("bin", shell_path(p("firmware.bin"))); push("hex", shell_path(p("firmware.hex")));
         push("cpu_flags", core.gcc);
         __samar_call_runner(samar, (char*) "llvm::no_os::native_bin");
     }

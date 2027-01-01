@@ -29,6 +29,8 @@ class aarch64_darwin : public aarch64_linux {
     std::string cdata;      // strings of the current function
 
 protected:
+    bool elf() const override { return false; }
+
     bool linux_kernel() const override { return false; }
     Lse lse() const override { return Lse::always; }            // since the M1
 
