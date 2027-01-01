@@ -40,7 +40,7 @@ my %MODES = (
         compiler  => "gcc",
         flags     => ["-O2", "-ggdb", "-fPIC", "-I.", "-Isrc/"],
         linker    => "gcc",
-        linkflags => ["-shared", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
+        linkflags => ["-shared", "-pthread", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
         headers   => 0,
     },
 
@@ -49,7 +49,7 @@ my %MODES = (
         compiler  => "g++",
         flags     => ["-std=gnu++20", "-O2", "-ggdb", "-fno-var-tracking", "-fPIC", "-I.", "-Isrc/"],
         linker    => "g++",
-        linkflags => ["-shared", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
+        linkflags => ["-shared", "-pthread", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
         headers   => 0,
     },
 
@@ -58,7 +58,7 @@ my %MODES = (
         compiler  => "g++",
         flags     => ["-std=gnu++20", "-O2", "-ggdb", "-fPIC", "-Isrc/", "-I."],
         linker    => "g++",
-        linkflags => ["-shared", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
+        linkflags => ["-shared", "-pthread", "-L$ENV{HOME}/.carla/bin/", "-leva", "-lsamar"],
         headers   => 1,
     },
 );

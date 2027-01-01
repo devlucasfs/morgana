@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "src/recognize/parser.hpp"
+#include "src/codegen/names.hpp"
+#include "src/codegen/hands.hpp"
 
 /*
  * Rewrites of the program before registers are assigned, in this order:
@@ -435,16 +437,16 @@ inline Code tail_recursion(Code in, const std::string& entrypoint) {
 struct Loop { std::size_t first, last; };               // label and last jump to it
 
 struct Shape {
-    std::unordered_map<std::string, std::string> alias;
-    std::unordered_map<std::string, std::vector<std::size_t>> defs, uses, jumps;
-    std::unordered_map<std::string, std::vector<std::size_t>> reads, writes;    // uses: both
-    std::unordered_map<std::string, std::size_t> labels;
-    std::unordered_map<std::string, Ty> allocs, types;
-    std::unordered_set<std::string> boolean;            // results of a comparison
-    std::unordered_set<std::string> known, exposed;     // exposed: reached through an address
+    NameMap<std::string> alias;
+    NameMap<Places> defs, uses, jumps;
+    NameMap<Places> reads, writes;                      // uses: both
+    NameMap<std::size_t> labels;
+    NameMap<Ty> allocs, types;
+    NameSet boolean;                                    // results of a comparison
+    NameSet known, exposed;                             // exposed: reached through an address
     std::vector<Loop> loops;                            // entered only from the top
 
-    std::string root(const std::string& n) const {
+    const std::string& root(const std::string& n) const {
         auto a = alias.find(n);
         return a == alias.end() ? n : a->second;
     }
@@ -518,11 +520,11 @@ struct Shape {
         if(! find_loops ) return;
 
         std::vector<std::pair<std::size_t, std::size_t>> edges;     // label, jump
-        for( const auto& [name, from] : jumps )
+        for( const auto& [name, from] : jumps.all() )
             if( auto l = labels.find(name); l != labels.end() )
                 for( std::size_t f : from ) edges.push_back({ l->second, f });
 
-        for( const auto& [name, from] : jumps ) {
+        for( const auto& [name, from] : jumps.all() ) {
             auto at = labels.find(name);
             if( at == labels.end() ) continue;
             Loop l{ at->second, *std::max_element(from.begin(), from.end()) };
@@ -1390,10 +1392,18 @@ inline void each_operand(Instruction& ins, Callback<Operand> f) {
     }, ins);
 }
 
+// What `simplify` knows about a function while its three passes go around: made again only when the code isn't the same.
+struct Known {
+    std::optional<Shape> shape;
+    Shape& of(Code& in) { if(! shape ) shape.emplace(in, false); return *shape; }
+    void forget() { shape.reset(); }
+};
+
 template<class Size>
-bool propagate(Code& in, Size size_of) {
-    Shape s(in, false);
+bool propagate(Code& in, Size size_of, Known& tables) {
+    Shape& s = tables.of(in);
     bool changed = false;
+    struct Forget { Known& tables; bool code = false; ~Forget() { if( code ) tables.forget(); } } touched{ tables };
 
     std::vector<int> block(in.size());
     for( std::size_t i = 0, b = 0; i < in.size(); i++ ) {
@@ -1416,7 +1426,7 @@ bool propagate(Code& in, Size size_of) {
     // 1. in the whole function
     std::unordered_map<std::string, std::string> names;
     std::unordered_map<std::string, Operand> literals;
-    for( const auto& [x, type] : s.allocs ) {
+    for( const auto& [x, type] : s.allocs.all() ) {
         if(! alloc(x) ) continue;
         auto w = s.writes.find(x);
         if( w == s.writes.end() || w->second.size() != 1 || s.defs[x].size() != 2 ) continue;
@@ -1439,7 +1449,7 @@ bool propagate(Code& in, Size size_of) {
         if( b && ! b->a.literal && decimal(b->b, y) && ((y == 0 && (b->op == "add" || b->op == "sub")) || (y == 1 && b->op == "mul"))
             && size_of(b->operand) == 8 && size_of(b->result) == 8 && s.plain(b->dst) && s.defs[b->dst].size() == 1 ) {
             const std::string r = s.root(b->a.text);
-            if( fixed(r) && size_of(s.types.at(r)) == 8 && ! is_float(s.types.at(r)) ) { const std::string dst = b->dst; ins = load_op{ dst, r }; changed = true; continue; }
+            if( fixed(r) && size_of(s.types.at(r)) == 8 && ! is_float(s.types.at(r)) ) { const std::string dst = b->dst; ins = load_op{ dst, r }; changed = touched.code = true; continue; }
         }
         if(! b || ! fixed(b->dst) || size_of(b->operand) != 8 || size_of(b->result) != 8 || ! decimal(b->a, x) || ! decimal(b->b, y) ) continue;
         long long v = b->op == "add" ? x + y : b->op == "sub" ? x - y : b->op == "mul" ? x * y : -1;
@@ -1449,7 +1459,8 @@ bool propagate(Code& in, Size size_of) {
         for( auto f = names.find(r); f != names.end(); f = names.find(r) ) r = f->second;
         return r;
     };
-    if(! names.empty() || ! literals.empty() )
+    if(! names.empty() || ! literals.empty() ) {
+        touched.code = true;
         for( auto& ins : in ) {
             each_operand(ins, [&](Operand& o) {
                 if( o.literal ) return;
@@ -1463,6 +1474,7 @@ bool propagate(Code& in, Size size_of) {
             });
             if( st && names.count(s.root(target)) ) ins = std::monostate{};
         }
+    }
     if( changed ) return true;
 
     // 2. inside a block: only when no read of the variable is left, or it is a literal
@@ -1501,13 +1513,13 @@ bool propagate(Code& in, Size size_of) {
         for( auto& u : uses ) {
             if(! all && ! u.value.literal ) continue;
             if( u.operand ) *u.operand = u.value; else *u.name = u.value.text;
-            changed = true;
+            changed = touched.code = true;
         }
     }
     return changed;
 }
 
-inline bool thread_jumps(Code& in) {
+inline bool thread_jumps(Code& in, Known& tables) {
     // jnz a; br b; a:   ->   jz b; a:
     for( std::size_t i = 0; i + 2 < in.size(); i++ ) {
         auto* br   = std::get_if<branch_op>(&in[i]);
@@ -1517,13 +1529,14 @@ inline bool thread_jumps(Code& in) {
         br->target  = over->target;
         br->nonzero = ! br->nonzero;
         in[i + 1]   = std::monostate{};
+        tables.forget();
     }
 
-    Shape s(in, false);
+    Shape& s = tables.of(in);
     std::unordered_map<std::size_t, Code> before;
     std::unordered_map<std::size_t, std::string> added;         // position -> label made there
     int n = 0;
-    for( const auto& [name, at] : s.labels ) if( name.rfind("Lthread", 0) == 0 ) n = std::max(n, std::atoi(name.c_str() + 7) + 1);
+    for( const auto& [name, at] : s.labels.all() ) if( name.rfind("Lthread", 0) == 0 ) n = std::max(n, std::atoi(name.c_str() + 7) + 1);
 
     std::unordered_map<std::string, bool> known;                // root -> is it not zero?
     std::vector<std::pair<std::string, std::string>> copies;    // stores since the last label
@@ -1615,19 +1628,21 @@ inline bool thread_jumps(Code& in) {
         }
         if( jump ) { known.clear(); copies.clear(); }
     }
-    if(! before.empty() ) in = rebuild(in, before, {});
+    const bool grows = ! before.empty();
+    if( grows ) in = rebuild(in, before, {});
+    if( grows || changed ) tables.forget();
     return changed;
 }
 
-inline bool remove_dead(Code& in) {
+inline bool remove_dead(Code& in, Known& tables) {
     bool changed = false, again = true;
     while( again ) {
         again = false;
-        Shape s(in, false);
+        Shape& s = tables.of(in);
         for( auto& ins : in )
             if( auto* st = std::get_if<store_op>(&ins) ) if( const std::string r = s.root(st->target); s.plain(r) ) st->target = r;
 
-        std::unordered_map<std::string, int> uses;              // by name, stores don't count
+        NameMap<int> uses;                                      // by name, stores don't count
         for( auto& ins : in ) {
             auto* st = std::get_if<store_op>(&ins);
             if( st ) {
@@ -1638,8 +1653,7 @@ inline bool remove_dead(Code& in) {
         }
         auto unused = [&](const std::string& n) { return ! uses.count(n); };
 
-        Code out;
-        out.reserve(in.size());
+        std::vector<char> gone;                                 // empty while nothing is
         bool reachable = true;
         for( std::size_t i = 0; i < in.size(); i++ ) {
             auto& ins = in[i];
@@ -1674,15 +1688,21 @@ inline bool remove_dead(Code& in) {
                     dead = l->name == o->target;
                 }
             }
-            if( dead ) { again = true; continue; }
+            if( dead ) { again = true; gone.resize(in.size()); gone[i] = 1; continue; }
             if( std::holds_alternative<br_op>(ins) || std::holds_alternative<ret_op>(ins) ) reachable = false;
-            out.push_back(std::move(ins));
         }
-        in = std::move(out);
+        if( again ) tables.forget();
+        if(! gone.empty() ) {
+            std::size_t kept = 0;
+            for( std::size_t i = 0; i < in.size(); i++ )
+                if(! gone[i] ) { if( kept != i ) in[kept] = std::move(in[i]); kept++; }
+            in.erase(in.begin() + static_cast<long>(kept), in.end());
+        }
         changed |= again;
     }
     return changed;
 }
+inline bool remove_dead(Code& in) { Known tables; return remove_dead(in, tables); }
 
 // ─────────────────────────────────────────────────────────────
 //     x / 8   ->   x >> 3          x % 8   ->   x & 7
@@ -3965,7 +3985,7 @@ struct LaneMap {
             for( std::size_t k = l.first + 1; k < l.last; k++ ) {
                 auto* st = std::get_if<store_op>(&in[k]);
                 if( st && ! aside(k) && s.allocs.count(st->target) && ! inside(s.defs.at(st->target).front()) ) { if(! i.empty() ) fail(); i = st->target; }
-                each_name(in[k], [&](std::string& n) { for( std::size_t u : s.uses.count(n) ? s.uses.at(n) : std::vector<std::size_t>{} ) if( u <= l.first || u >= l.last ) fail(); }, [](std::string&) {});
+                each_name(in[k], [&](std::string& n) { for( std::size_t u : s.uses.count(n) ? s.uses.at(n) : Places{} ) if( u <= l.first || u >= l.last ) fail(); }, [](std::string&) {});
                 if( auto* o = std::get_if<load_op>(&in[k]) )        // a name of the loop, read after it
                     for( std::size_t u = 0; u < in.size(); u++ ) if( u < l.first || u > l.last ) each_name(in[u], [](std::string&) {}, [&](std::string& n) { if( n == o->dst ) fail(); });
             }
@@ -5634,10 +5654,11 @@ template<class Size>
 Code optimize_function(Code code, const std::string& entrypoint, Size size_of, const Options& opt = { true, true }) {
     for( const auto& i : code ) if( physical(i) ) return code;
     auto simplify = [&] {
+        Known tables;
         for( int round = 0; round < 12; round++ ) {
-            bool changed = propagate(code, size_of);
-            changed |= thread_jumps(code);
-            changed |= remove_dead(code);
+            bool changed = propagate(code, size_of, tables);
+            changed |= thread_jumps(code, tables);
+            changed |= remove_dead(code, tables);
             if(! changed ) break;
         }
     };
@@ -5691,21 +5712,30 @@ Code optimize_function(Code code, const std::string& entrypoint, Size size_of, c
     return code;
 }
 
-// Calls `change` on every function, prologue to epilogue, and puts back what it returns.
+// Calls `change` on every function, prologue to epilogue, and puts back what it returns. They are changed at the same
+// time, by all the threads of the machine: `change` only sees its function, and the order of the program is the same.
 template<class F>
 void each_function(Ins& ins, F change) {
-    Code out, body;
-    bool open = false;
-    for( auto& it : ins.set ) {
-        open |= std::holds_alternative<prologue>(it);
-        const bool end = open && std::holds_alternative<epilogue>(it);
-        (open ? body : out).push_back(std::move(it));
-        if(! end ) continue;
-        for( auto& r : change(std::move(body)) ) out.push_back(std::move(r));
-        body = {};
-        open = false;
+    const auto all = functions(ins.set);
+    std::vector<Code> bodies(all.size());
+    for( std::size_t k = 0; k < all.size(); k++ ) {
+        const auto from = ins.set.begin() + static_cast<long>(all[k].first), to = ins.set.begin() + static_cast<long>(all[k].last) + 1;
+        bodies[k].assign(std::make_move_iterator(from), std::make_move_iterator(to));
     }
-    for( auto& it : body ) out.push_back(std::move(it));
+    std::vector<std::size_t> sizes;
+    for( const auto& b : bodies ) sizes.push_back(b.size());
+    many_hands(sizes, [&](std::size_t k) { bodies[k] = change(std::move(bodies[k])); });
+
+    Code out;
+    out.reserve(ins.set.size());
+    std::size_t i = 0;
+    for( std::size_t k = 0; k < all.size(); k++ ) {
+        for( ; i < all[k].first; i++ ) out.push_back(std::move(ins.set[i]));
+        for( auto& r : bodies[k] ) out.push_back(std::move(r));
+        bodies[k] = {};
+        i = all[k].last + 1;
+    }
+    for( ; i < ins.set.size(); i++ ) out.push_back(std::move(ins.set[i]));
     ins.set = std::move(out);
 }
 
@@ -5808,8 +5838,7 @@ inline Code drop_nothings(Code in) {
 inline void optimize_program(Ins& ins, const std::string& entrypoint, std::size_t (*size_of)(const Ty&), const Options& opt) {
     each_function(ins, [](Code c) { unique_names(c); return c; });
     ins.set = inline_calls(std::move(ins.set), entrypoint, opt.lanes);
-    each_function(ins, [](Code c) { return drop_nothings(direct_variables(std::move(c))); });
-    each_function(ins, [&](Code c) { return optimize_function(std::move(c), entrypoint, size_of, opt); });
+    each_function(ins, [&](Code c) { return optimize_function(drop_nothings(direct_variables(std::move(c))), entrypoint, size_of, opt); });
 }
 
 }  // namespace ir_passes

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <cctype>
+#include <cstring>
 #include <algorithm>
 
 enum class TkKind {
@@ -115,10 +116,12 @@ inline std::vector<uint8_t> read_file(
         );
     }
 
-    return std::vector<uint8_t>(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>()
-    );
+    file.seekg(0, std::ios::end);
+    std::vector<uint8_t> bytes(static_cast<std::size_t>(file.tellg()));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if(! file ) throw std::runtime_error("Lexer: Failed to read file");
+    return bytes;
 }
 
 inline std::vector<Tk> lexer(std::filesystem::path file) {
@@ -139,7 +142,7 @@ inline std::vector<Tk> lexer(std::filesystem::path file) {
         if( lex.empty() ) return;
 
         Tk tk {
-            .lex = lex,
+            .lex = std::move(lex),
             .line = start_line,
             .col = start_col
         };
@@ -150,8 +153,25 @@ inline std::vector<Tk> lexer(std::filesystem::path file) {
         lex.clear();
     };
 
+    // what only adds to a token: a text has millions of them in a row
+    bool plain[256];
+    for( int b = 0; b < 256; b++ ) plain[b] = ! std::isspace(b) && ! std::strchr("\"#,(){}", b);      // and not 0, that strchr finds
+    tokens.reserve(bytes.size() / 6);
+
     for( std::size_t i = 0; i < bytes.size(); i++ ) {
         char c = static_cast<char>(bytes[i]);
+        if( plain[bytes[i]] && ! in_comment ) {
+            if( lex.empty() ) {
+                start_line = line;
+                start_col = col;
+            }
+            std::size_t end = i + 1;
+            while( end < bytes.size() && plain[bytes[end]] ) end++;
+            lex.append(reinterpret_cast<const char*>(&bytes[i]), end - i);
+            col += end - i;
+            i = end - 1;
+            continue;
+        }
         if( in_comment ) {
             if( c != '\n' ) {
                 ++col;
